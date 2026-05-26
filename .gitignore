@@ -1,0 +1,68 @@
+# ── Python ─────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+*.whl
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ── Virtual environments ──────────────────────────────
+.venv/
+venv/
+ENV/
+env/
+.env.local
+
+# ── IDE / Editor ──────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+*.sublime-project
+*.sublime-workspace
+
+# ── OS generated ──────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+
+# ── Project storage (user data) ──────────────────────
+# The ~/.clienter-tas/ folder is user-specific
+# and should never be committed
+
+# ── Generated executables in project root ─────────────
+*.tas
+*.tas.bat
+*.tas.sh
+
+# ── Test / Debug ──────────────────────────────────────
+*.log
+*.tmp
+*.bak
+*.orig
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ── Documentation build ──────────────────────────────
+docs/_build/
+site/
+
+# ── Compiled ──────────────────────────────────────────
+*.pyc
+*.pyo
+__pycache__
