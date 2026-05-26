@@ -1,4 +1,4 @@
-# ── Python ─────────────────────────────────────────────
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -10,17 +10,14 @@ dist/
 build/
 eggs/
 *.whl
-pip-log.txt
-pip-delete-this-directory.txt
 
-# ── Virtual environments ──────────────────────────────
+# Virtual environments
 .venv/
 venv/
 ENV/
 env/
-.env.local
 
-# ── IDE / Editor ──────────────────────────────────────
+# IDE
 .vscode/
 .idea/
 *.swp
@@ -29,27 +26,19 @@ env/
 .DS_Store
 Thumbs.db
 desktop.ini
-*.sublime-project
-*.sublime-workspace
 
-# ── OS generated ──────────────────────────────────────
+# OS
 .DS_Store
-.DS_Store?
 ._*
 .Spotlight-V100
 .Trashes
-ehthumbs.db
 
-# ── Project storage (user data) ──────────────────────
-# The ~/.clienter-tas/ folder is user-specific
-# and should never be committed
-
-# ── Generated executables in project root ─────────────
+# Generated files in project root
 *.tas
 *.tas.bat
 *.tas.sh
 
-# ── Test / Debug ──────────────────────────────────────
+# Test / Debug
 *.log
 *.tmp
 *.bak
@@ -57,12 +46,3 @@ ehthumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
-
-# ── Documentation build ──────────────────────────────
-docs/_build/
-site/
-
-# ── Compiled ──────────────────────────────────────────
-*.pyc
-*.pyo
-__pycache__

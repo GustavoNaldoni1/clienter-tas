@@ -1,39 +1,38 @@
 #!/usr/bin/env python3
 """
-cTas - clienter-tas CLI v4.3
-Tool-Assisted Speedrun Input Recorder, Executor, Timeline, Macros & Storage
-
-A global command-line tool for recording, editing, executing, and managing
-Tool-Assisted Speedrun inputs — frame by frame.
-
-Install once, use everywhere — like `git` for TAS inputs.
+cTas - clienter-tas CLI v4.6
+Tool-Assisted Speedrun Input Recorder, Executor, Timeline, Stats, Macros,
+Multi-Device Backends & Storage.
 
 Storage: ~/.clienter-tas/{tas, exe, sh, macros}
 
 Commands:
-    cTas record [options] [frames...]
+    cTas record [-d DEVICE] [options] [frames...]
     cTas edit FILE [FROM] [TO]
-    cTas exec FILE [TIMER] [MODE]
+    cTas exec FILE [TIMER] [MODE] [-d DEVICE] [--sync]
     cTas timeline FILE [--from N] [--to N] [-g] [-c]
+    cTas stats FILE [--heatmap]
+    cTas backends
+    cTas recmouse
     cTas delete FILE [MODE]
     cTas convert INPUT OUTPUT [MODE]
-    cTas push FILE FOLDER
-    cTas pull FILE FOLDER
-    cTas commit FILE FOLDER
-    cTas rollback FILE FOLDER
-    cTas macros
-    cTas macro create NAME [frames...]
-    cTas macro record NAME
-    cTas macro info NAME
-    cTas macro delete NAME
+    cTas push / pull / commit / rollback
+    cTas macros / macro ...
     cTas storage
     cTas help [COMMAND]
+
+Devices:
+    keyboard    pynput + pyautogui          (record + execute)
+    xinput      Xbox via XInput ctypes      (record, Windows)
+    vgamepad    Virtual Xbox 360             (execute, vgamepad lib)
+    sdl         SDL2 / pygame               (record, cross-platform)
+    vigem       Virtual DualShock 4          (execute, vgamepad lib)
+    misto       keyboard + vgamepad mixed    (execute)
 """
 
 import sys
 import os
 
-# Enable ANSI escape codes on Windows terminals
 if os.name == 'nt':
     try:
         os.system('')
@@ -41,14 +40,19 @@ if os.name == 'nt':
         pass
 
 import argparse
+import ctypes
 import datetime
+import re
 import shutil
 import stat
+import struct
 import subprocess
+import threading
 import time
+from abc import ABC, abstractmethod
 from pathlib import Path
 
-VERSION = "4.3"
+VERSION = "4.6"
 
 
 # ════════════════════════════════════════════════════════════════
@@ -56,211 +60,106 @@ VERSION = "4.3"
 # ════════════════════════════════════════════════════════════════
 
 class C:
-    """ANSI escape codes for terminal coloring."""
-    RST = "\033[0m"     # Reset all formatting
-    B   = "\033[1m"     # Bold
-    DIM = "\033[2m"     # Dim / muted
-    G   = "\033[32m"    # Green
-    CY  = "\033[36m"    # Cyan
-    Y   = "\033[33m"    # Yellow
-    RD  = "\033[31m"    # Red
-    M   = "\033[35m"    # Magenta
-    W   = "\033[97m"    # Bright white
+    RST = "\033[0m"
+    B   = "\033[1m"
+    DIM = "\033[2m"
+    G   = "\033[32m"
+    CY  = "\033[36m"
+    Y   = "\033[33m"
+    RD  = "\033[31m"
+    M   = "\033[35m"
+    W   = "\033[97m"
 
 
-def ok(message):
-    """Print a success message with a green checkmark.
-
-    Args:
-        message: Text to display.
-    """
-    print(f"  {C.G}\u2713 {message}{C.RST}")
+def ok(msg):
+    print(f"  {C.G}\u2713 {msg}{C.RST}")
 
 
-def err(message):
-    """Print an error message with a red cross.
-
-    Args:
-        message: Text to display.
-    """
-    print(f"  {C.RD}\u2717 {message}{C.RST}")
+def err(msg):
+    print(f"  {C.RD}\u2717 {msg}{C.RST}")
 
 
-def info(message):
-    """Print an informational message in cyan.
-
-    Args:
-        message: Text to display.
-    """
-    print(f"  {C.CY}{message}{C.RST}")
+def info(msg):
+    print(f"  {C.CY}{msg}{C.RST}")
 
 
-def warn(message):
-    """Print a warning message in yellow.
-
-    Args:
-        message: Text to display.
-    """
-    print(f"  {C.Y}\u26a0 {message}{C.RST}")
+def warn(msg):
+    print(f"  {C.Y}\u26a0 {msg}{C.RST}")
 
 
 # ════════════════════════════════════════════════════════════════
-#  HOME DIRECTORY & STORAGE SYSTEM
+#  HOME & STORAGE
 # ════════════════════════════════════════════════════════════════
 
 def get_home():
-    """Detect the user's home directory cross-platform.
-
-    Attempts multiple strategies in order:
-    1. ``pathlib.Path.home()`` — standard Python approach
-    2. ``USERPROFILE`` or ``HOME`` environment variables (Windows)
-    3. ``HOMEDRIVE + HOMEPATH`` (Windows last resort)
-    4. ``os.path.expanduser('~')`` (Unix fallback)
-
-    Returns:
-        Path: The resolved home directory.
-    """
     try:
-        home = Path.home()
-        if home.exists():
-            return home
+        h = Path.home()
+        if h.exists():
+            return h
     except Exception:
         pass
-
     if os.name == 'nt':
         env = os.environ.get('USERPROFILE') or os.environ.get('HOME')
         if env:
             return Path(env)
-        drive = os.environ.get('HOMEDRIVE', 'C:')
-        path = os.environ.get('HOMEPATH', '\\Users\\Default')
-        return Path(drive + path)
-
+        return Path(os.environ.get('HOMEDRIVE', 'C:')
+                     + os.environ.get('HOMEPATH', '\\Users\\Default'))
     return Path(os.path.expanduser('~'))
 
 
-# Allow custom storage location via the CTAS_HOME environment variable.
-# Example:  set CTAS_HOME=D:\my-tas-data   (Windows)
-#           export CTAS_HOME=/custom/path   (Linux/macOS)
-_env_home = os.environ.get('CTAS_HOME')
-HOME = Path(_env_home) if _env_home else get_home()
-
-# Storage directory structure
+HOME = Path(os.environ.get('CTAS_HOME', '')) if os.environ.get('CTAS_HOME') else get_home()
 STORAGE_ROOT   = HOME / ".clienter-tas"
-STORAGE_TAS    = STORAGE_ROOT / "tas"       # .tas data and script files
-STORAGE_EXE    = STORAGE_ROOT / "exe"       # .bat Windows launchers
-STORAGE_SH     = STORAGE_ROOT / "sh"        # .sh Unix launchers
-STORAGE_MACROS = STORAGE_ROOT / "macros"    # Reusable macro files
+STORAGE_TAS    = STORAGE_ROOT / "tas"
+STORAGE_EXE    = STORAGE_ROOT / "exe"
+STORAGE_SH     = STORAGE_ROOT / "sh"
+STORAGE_MACROS = STORAGE_ROOT / "macros"
 
 
 def ensure_storage():
-    """Create the storage directory tree if it does not exist.
-
-    Creates the following directories:
-        ~/.clienter-tas/tas/
-        ~/.clienter-tas/exe/
-        ~/.clienter-tas/sh/
-        ~/.clienter-tas/macros/
-
-    Returns:
-        bool: ``True`` if storage exists or was created successfully,
-              ``False`` on failure.
-    """
-    for folder in (STORAGE_TAS, STORAGE_EXE, STORAGE_SH, STORAGE_MACROS):
+    for f in (STORAGE_TAS, STORAGE_EXE, STORAGE_SH, STORAGE_MACROS):
         try:
-            folder.mkdir(parents=True, exist_ok=True)
+            f.mkdir(parents=True, exist_ok=True)
         except Exception:
             pass
-    if not STORAGE_ROOT.exists():
-        err(f"Could not create storage: {STORAGE_ROOT}")
-        return False
-    return True
+    return STORAGE_ROOT.exists()
 
 
 def get_storage_path(name):
-    """Resolve a human-readable folder name to its storage ``Path``.
-
-    Args:
-        name: Folder identifier. Accepted values (case-insensitive):
-              ``'tas'``, ``'exe'``, ``'executavel'``, ``'executable'``,
-              ``'exec'``, ``'windows'``, ``'bat'``, ``'sh'``, ``'shell'``,
-              ``'linux'``, ``'mac'``, ``'bash'``, ``'macros'``, ``'macro'``.
-
-    Returns:
-        Path or None: The resolved directory path, or ``None`` if
-        the name is not recognized.
-    """
-    name = name.lower().strip().lstrip('.')
-    if name in ("tas",):
-        return STORAGE_TAS
-    if name in ("exe", "executavel", "executable", "exec", "windows", "bat"):
-        return STORAGE_EXE
-    if name in ("sh", "shell", "linux", "mac", "bash"):
-        return STORAGE_SH
-    if name in ("macros", "macro"):
-        return STORAGE_MACROS
+    n = name.lower().strip().lstrip('.')
+    if n in ("tas",):                     return STORAGE_TAS
+    if n in ("exe", "bat", "executable"): return STORAGE_EXE
+    if n in ("sh", "shell", "bash"):      return STORAGE_SH
+    if n in ("macros", "macro"):          return STORAGE_MACROS
     return None
 
 
 def list_storage():
-    """Print the full contents of the ``~/.clienter-tas/`` storage tree.
-
-    Displays each subfolder with its file count, file names, and sizes.
-    """
     ensure_storage()
-    print(f"\n  {C.CY}{C.B}\u2550\u2550\u2550 Storage: {STORAGE_ROOT} "
-          f"\u2550\u2550\u2550{C.RST}\n")
-    for label, path in [
-        ("tas",    STORAGE_TAS),
-        ("exe",    STORAGE_EXE),
-        ("sh",     STORAGE_SH),
-        ("macros", STORAGE_MACROS),
-    ]:
+    print(f"\n  {C.CY}{C.B}\u2550\u2550\u2550 Storage: {STORAGE_ROOT} \u2550\u2550\u2550{C.RST}\n")
+    for label, path in [("tas", STORAGE_TAS), ("exe", STORAGE_EXE),
+                        ("sh", STORAGE_SH), ("macros", STORAGE_MACROS)]:
         if not path.exists():
             print(f"  {C.RD}{label}/{C.RST}  {C.DIM}(does not exist){C.RST}\n")
             continue
         files = sorted(f for f in path.iterdir() if f.is_file())
-        count = len(files)
-        plural = "s" if count != 1 else ""
-        print(f"  {C.G}{C.B}{label}/{C.RST}  "
-              f"{C.DIM}({count} file{plural}){C.RST}")
+        print(f"  {C.G}{C.B}{label}/{C.RST}  {C.DIM}({len(files)} file{'s' if len(files)!=1 else ''}){C.RST}")
         for f in files:
-            size = f.stat().st_size
-            if size < 1024:
-                sz = f"{size} B"
-            elif size < 1024 ** 2:
-                sz = f"{size / 1024:.1f} KB"
-            else:
-                sz = f"{size / 1024 ** 2:.1f} MB"
+            s = f.stat().st_size
+            sz = f"{s} B" if s < 1024 else f"{s/1024:.1f} KB" if s < 1024**2 else f"{s/1024**2:.1f} MB"
             print(f"    {C.W}{f.name:<35} {C.DIM}{sz}{C.RST}")
         if not files:
             print(f"    {C.DIM}(empty){C.RST}")
         print()
 
 
-# ════════════════════════════════════════════════════════════════
-#  PYTHON INTERPRETER DETECTION
-# ════════════════════════════════════════════════════════════════
-
 def find_python():
-    """Locate the full path to the current Python interpreter.
-
-    Tries ``python3``, ``python``, ``py`` in order, running a quick
-    subprocess test for each. Falls back to ``sys.executable``.
-
-    Returns:
-        str: Absolute path to the Python executable.
-    """
     for cmd in ("python3", "python", "py"):
         try:
-            # CREATE_NO_WINDOW on Windows to avoid console flash
             flags = 0x08000000 if os.name == 'nt' else 0
-            result = subprocess.run(
-                [cmd, "-c", "import sys; print(sys.executable)"],
-                capture_output=True, text=True, timeout=5,
-                creationflags=flags,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
+            r = subprocess.run([cmd, "-c", "import sys;print(sys.executable)"],
+                               capture_output=True, text=True, timeout=5, creationflags=flags)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
         except Exception:
             pass
     return sys.executable
@@ -270,2573 +169,2127 @@ PYTHON = find_python()
 
 
 # ════════════════════════════════════════════════════════════════
-#  TAS DATA — CORE DATA MODEL
+#  TAS DATA MODEL
 # ════════════════════════════════════════════════════════════════
 
 class TasData:
-    """Represents a complete TAS (Tool-Assisted Speedrun) recording.
-
-    A recording consists of:
-    - Metadata (input method, creation date, total frames, rerecords).
-    - A mapping of frame numbers to lists of button names.
-    - Optional ``#import`` directives that load macro files.
-    - Macro references (``@name``) inside frame button lists.
-
-    Attributes:
-        input_method (str):  Input device type (``'keyboard'``, ``'controller'``,
-                             or ``'misto'``).
-        created (str):       ISO-8601 timestamp of creation.
-        total_frames (int):  Total frame count (highest frame + 1).
-        rerecords (int):     Number of rerecords during recording.
-        frames (dict):       ``{int: [str, ...]}`` — frame number to button list.
-        macros (dict):       ``{str: {int: [str, ...]}}`` — loaded macro data,
-                             keyed by macro name.
-        imports (list):      ``[str, ...]`` — filenames that were imported.
-
-    Example:
-        >>> data = TasData()
-        >>> data.frames = {0: ['ENTER'], 10: ['DOWN', 'ENTER']}
-        >>> data.save_executable('demo.tas', to_storage=True)
-    """
-
     def __init__(self):
         self.input_method = "keyboard"
         self.created = datetime.datetime.now().isoformat(timespec='seconds')
         self.total_frames = 0
         self.rerecords = 0
-        self.frames = {}       # {int: [str, ...]}
-        self.macros = {}       # {str: {int: [str, ...]}}
-        self.imports = []      # [str, ...]
+        self.frames = {}
+        self.macros = {}
+        self.imports = []
+        self._user_saved = False
 
-    # ── Frame manipulation ─────────────────────────────────────
-
-    def set_frame(self, frame_number, buttons):
-        """Set the buttons for a given frame.
-
-        Args:
-            frame_number (int): The frame index.
-            buttons (list[str]): List of button names.  An empty list
-                deletes the frame entry.
-        """
+    def set_frame(self, n, buttons):
         if buttons:
-            self.frames[frame_number] = list(buttons)
-        elif frame_number in self.frames:
-            del self.frames[frame_number]
+            self.frames[n] = list(buttons)
+        elif n in self.frames:
+            del self.frames[n]
 
-    def get_frame(self, frame_number):
-        """Get the buttons for a given frame.
-
-        Args:
-            frame_number (int): The frame index.
-
-        Returns:
-            list[str]: Button names for that frame, or an empty list
-            if no input is recorded.
-        """
-        return self.frames.get(frame_number, [])
-
-    # ── Macro resolution ───────────────────────────────────────
+    def get_frame(self, n):
+        return self.frames.get(n, [])
 
     def resolve_macros(self):
-        """Expand all ``@macro`` references into concrete frame data.
-
-        For each frame whose button list contains ``@name``:
-        1. The ``@name`` entry is removed from that frame's buttons.
-        2. The referenced macro's frames are inserted, shifted so
-           that the macro's first frame aligns with the invocation frame.
-
-        If the same target frame already exists (from another macro or
-        direct input), the button sets are merged (union).
-
-        Returns:
-            dict: A new ``{int: [str, ...]}`` mapping with all macros
-            fully expanded.  Original ``self.frames`` is not modified.
-        """
         resolved = {}
-
-        for frame_number, buttons in self.frames.items():
+        for fn, buttons in self.frames.items():
             macro_refs = [b for b in buttons if b.startswith('@')]
-            normal_buttons = [b for b in buttons if not b.startswith('@')]
-
-            # Keep normal (non-macro) buttons at this frame
-            if normal_buttons:
-                resolved[frame_number] = list(normal_buttons)
-
-            # Expand each macro reference
+            normal = [b for b in buttons if not b.startswith('@')]
+            if normal:
+                resolved[fn] = list(normal)
             for ref in macro_refs:
-                macro_name = ref[1:]  # Strip the leading '@'
-
-                if macro_name not in self.macros:
-                    warn(f"Macro not defined: @{macro_name}")
-                    continue
-
-                macro_frames = self.macros[macro_name]
-                if not macro_frames:
-                    continue
-
-                # Shift macro frames so that the macro's earliest frame
-                # aligns with the invocation frame number.
-                min_macro_frame = min(macro_frames.keys())
-                for macro_frame, macro_buttons in macro_frames.items():
-                    target_frame = frame_number + (macro_frame - min_macro_frame)
-                    if target_frame in resolved:
-                        # Merge buttons (union, no duplicates)
-                        existing = set(resolved[target_frame])
-                        existing.update(macro_buttons)
-                        resolved[target_frame] = sorted(existing)
+                mn = ref[1:]
+                if mn not in self.macros:
+                    warn(f"Macro not defined: @{mn}"); continue
+                mf = self.macros[mn]
+                if not mf: continue
+                base = min(mf.keys())
+                for mfr, mb in mf.items():
+                    t = fn + (mfr - base)
+                    if t in resolved:
+                        s = set(resolved[t]); s.update(mb); resolved[t] = sorted(s)
                     else:
-                        resolved[target_frame] = list(macro_buttons)
-
+                        resolved[t] = list(mb)
         return resolved
 
     def has_macros(self):
-        """Check whether any frame contains an ``@macro`` reference.
-
-        Returns:
-            bool: ``True`` if at least one frame has a button starting
-            with ``'@'``.
-        """
-        for buttons in self.frames.values():
-            if any(b.startswith('@') for b in buttons):
-                return True
-        return False
-
-    # ── Save: plain-text .tas (data only) ──────────────────────
+        return any(b.startswith('@') for buttons in self.frames.values() for b in buttons)
 
     def save_simple(self, path, to_storage=True):
-        """Save the recording as a plain-text ``.tas`` file.
-
-        The file contains only metadata headers and frame data lines.
-        It is *not* a Python script and cannot be executed directly.
-
-        Args:
-            path (str):         Filename (e.g., ``'output.tas'``).
-            to_storage (bool):  If ``True``, saves into
-                ``~/.clienter-tas/tas/``.  If ``False``, saves to the
-                exact path given (relative to CWD or absolute).
-        """
-        if to_storage:
-            ensure_storage()
-            dest = STORAGE_TAS / os.path.basename(path)
-        else:
-            dest = Path(path)
-
+        dest = (STORAGE_TAS / os.path.basename(path)) if to_storage else Path(path)
+        if to_storage: ensure_storage()
         with open(dest, 'w', encoding='utf-8') as f:
             self._write_header(f)
-            # Write import directives so they persist across reloads
             for imp in self.imports:
                 f.write(f"#import {imp}\n")
-            if self.imports:
-                f.write("#\n")
-            # Write frame data
-            for frame_number in sorted(self.frames):
-                f.write(f"{frame_number}:{','.join(self.frames[frame_number])}\n")
+            if self.imports: f.write("#\n")
+            for n in sorted(self.frames):
+                f.write(f"{n}:{','.join(self.frames[n])}\n")
         ok(str(dest))
 
-    # ── Save: auto-executable .tas + .bat + .sh ────────────────
-
     def save_executable(self, path, to_storage=True):
-        """Save as an auto-executable ``.tas`` Python script.
-
-        Generates three files:
-        - ``.tas``  — standalone Python script (auto-installs pynput).
-        - ``.bat``  — Windows launcher.
-        - ``.sh``   — Unix launcher.
-
-        If the recording contains ``@macro`` references, macros are
-        resolved (expanded) before writing the script.  If macros are
-        referenced but not loaded, falls back to ``save_simple()``.
-
-        Args:
-            path (str):         Filename (e.g., ``'output.tas'``).
-            to_storage (bool):  If ``True``, distributes files across
-                the storage subfolders (``tas/``, ``exe/``, ``sh/``).
-        """
         if to_storage:
             ensure_storage()
-            tas_dest = STORAGE_TAS / os.path.basename(path)
-            bat_dest = STORAGE_EXE / (os.path.basename(path) + ".bat")
-            sh_dest  = STORAGE_SH  / (os.path.basename(path) + ".sh")
-            tas_abs  = tas_dest.resolve()
+            tas_d = STORAGE_TAS / os.path.basename(path)
+            bat_d = STORAGE_EXE / (os.path.basename(path) + ".bat")
+            sh_d  = STORAGE_SH  / (os.path.basename(path) + ".sh")
+            tas_a = tas_d.resolve()
         else:
-            tas_dest = Path(path)
-            bat_dest = Path(path + ".bat")
-            sh_dest  = Path(path + ".sh")
-            tas_abs  = tas_dest.resolve()
-
-        # Resolve macros for the executable
+            tas_d = Path(path); bat_d = Path(path+".bat"); sh_d = Path(path+".sh")
+            tas_a = tas_d.resolve()
         if self.has_macros():
-            if self.macros:
-                # Macros are loaded — resolve them
-                resolved = self.resolve_macros()
+            if self.macros: resolved = self.resolve_macros()
             else:
-                # @references exist but macros were never imported.
-                # Cannot generate a working script — fall back to data.
-                warn("Cannot generate executable: @references exist but "
-                     "macros are not loaded.")
-                warn("Use 'import NAME.tas' in the recorder, or save "
-                     "as data format (-s data).")
-                self.save_simple(path, to_storage)
-                return
+                warn("@refs exist but macros not loaded. Use 'import FILENAME.tas'.")
+                self.save_simple(path, to_storage); return
         else:
             resolved = self.frames
-
-        # Build the embedded frame data string
-        frame_data = '\n'.join(
-            f"{n}:{','.join(resolved[n])}"
-            for n in sorted(resolved)
-        )
-        script = (EXEC_HEADER
-                  + f'_FD = """\\\n{frame_data}\n"""\n'
-                  + EXEC_FOOTER)
-
-        # Write the .tas Python script
-        with open(tas_dest, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(script)
-        # Make executable on Unix
+        fd = '\n'.join(f"{n}:{','.join(resolved[n])}" for n in sorted(resolved))
+        script = EXEC_HEADER + f'_FD = """\\\n{fd}\n"""\n' + EXEC_FOOTER
+        with open(tas_d, 'w', encoding='utf-8', newline='\n') as f: f.write(script)
         if os.name != 'nt':
-            current_stat = os.stat(tas_dest)
-            os.chmod(tas_dest,
-                     current_stat.st_mode
-                     | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-        # Write the .bat Windows launcher
-        python_exe = PYTHON.replace("/", "\\")
-        tas_win = str(tas_abs).replace("/", "\\")
-        with open(bat_dest, 'w', encoding='utf-8', newline='\r\n') as f:
-            f.write(f'@echo off\n')
-            f.write(f'"{python_exe}" "{tas_win}" %*\n')
-
-        # Write the .sh Unix launcher
-        tas_unix = str(tas_abs)
-        with open(sh_dest, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(f'#!/bin/bash\n')
-            f.write(f'"{PYTHON}" "{tas_unix}" "$@"\n')
+            s = os.stat(tas_d); os.chmod(tas_d, s.st_mode|stat.S_IXUSR|stat.S_IXGRP|stat.S_IXOTH)
+        pe = PYTHON.replace("/","\\"); tw = str(tas_a).replace("/","\\")
+        with open(bat_d, 'w', encoding='utf-8', newline='\r\n') as f:
+            f.write(f'@echo off\n"{pe}" "{tw}" %*\n')
+        with open(sh_d, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(f'#!/bin/bash\n"{PYTHON}" "{tas_a}" "$@"\n')
         if os.name != 'nt':
-            current_stat = os.stat(sh_dest)
-            os.chmod(sh_dest,
-                     current_stat.st_mode
-                     | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-        # Report
-        basename = os.path.basename(path)
+            s = os.stat(sh_d); os.chmod(sh_d, s.st_mode|stat.S_IXUSR|stat.S_IXGRP|stat.S_IXOTH)
+        bn = os.path.basename(path)
         if to_storage:
-            ok(f"{basename}      \u2192 {STORAGE_TAS}")
-            ok(f"{basename}.bat  \u2192 {STORAGE_EXE}")
-            ok(f"{basename}.sh   \u2192 {STORAGE_SH}")
-            print()
-            if os.name == 'nt':
-                info(f"Run: python {STORAGE_TAS / basename} 3")
-            else:
-                info(f"Run: {STORAGE_TAS / basename} 3")
+            ok(f"{bn} -> {STORAGE_TAS}"); ok(f"{bn}.bat -> {STORAGE_EXE}"); ok(f"{bn}.sh -> {STORAGE_SH}")
+            print(); info(f"Run: python {STORAGE_TAS / bn} 3")
         else:
-            ok(f"{basename} + {basename}.bat + {basename}.sh")
+            ok(f"{bn} + {bn}.bat + {bn}.sh")
 
-    # ── Header writer ──────────────────────────────────────────
-
-    def _write_header(self, file_handle):
-        """Write the ``.tas`` metadata header to an open file.
-
-        Args:
-            file_handle: A writable file object.
-        """
-        file_handle.write(f"#clienter-tas v{VERSION}\n")
-        file_handle.write(f"#input:{self.input_method}\n")
-        file_handle.write(f"#created:{self.created}\n")
-        file_handle.write(f"#total_frames:{self.total_frames}\n")
-        file_handle.write(f"#rerecords:{self.rerecords}\n")
-
-    # ── Load from file ─────────────────────────────────────────
+    def _write_header(self, fh):
+        fh.write(f"#clienter-tas v{VERSION}\n#input:{self.input_method}\n")
+        fh.write(f"#created:{self.created}\n#total_frames:{self.total_frames}\n")
+        fh.write(f"#rerecords:{self.rerecords}\n")
 
     @classmethod
     def load(cls, path, _depth=0):
-        """Load a ``.tas`` file into a ``TasData`` instance.
-
-        Handles both plain-text ``.tas`` files and polyglot
-        Python/``.tas`` files (where frame data is embedded inside
-        Python triple-quoted strings).
-
-        Also processes ``#import`` directives to load macro files.
-
-        Args:
-            path (str):     Path to the ``.tas`` file.
-            _depth (int):   Internal recursion depth limit.  Imports
-                nested more than 5 levels deep are rejected.
-
-        Returns:
-            TasData: A populated instance.
-        """
-        if _depth > 5:
-            warn(f"Import nesting limit reached: {path}")
-            return cls()
-
+        if _depth > 5: warn(f"Import nesting limit: {path}"); return cls()
         data = cls()
         with open(path, 'r', encoding='utf-8') as f:
-            in_docstring = False
+            in_doc = False
             for line in f:
-                stripped = line.strip()
-
-                # Handle Python triple-quoted docstrings.
-                # In polyglot .tas files, frame data lives inside """..."""
-                if stripped.startswith('"""') or stripped.startswith("'''"):
-                    if in_docstring:
-                        in_docstring = False
-                        continue
-                    in_docstring = True
-                    if (stripped.count('"""') >= 2
-                            or stripped.count("'''") >= 2):
-                        in_docstring = False
+                s = line.strip()
+                if s.startswith('"""') or s.startswith("'''"):
+                    if in_doc: in_doc = False; continue
+                    in_doc = True
+                    if s.count('"""') >= 2 or s.count("'''") >= 2: in_doc = False
                     continue
-
-                if in_docstring:
-                    if stripped.startswith('#') or (
-                        ':' in stripped and stripped[:1].isdigit()
-                    ):
-                        data._parse_line(stripped, _depth)
+                if in_doc:
+                    if s.startswith('#') or (':' in s and s[:1].isdigit()): data._parse_line(s, _depth)
                     continue
-
-                # Normal lines (outside docstrings)
-                if stripped.startswith('#') or (
-                    ':' in stripped and stripped[:1].isdigit()
-                ):
-                    data._parse_line(stripped, _depth)
-
+                if s.startswith('#') or (':' in s and s[:1].isdigit()): data._parse_line(s, _depth)
         return data
 
     def _parse_line(self, line, _depth=0):
-        """Parse a single line of ``.tas`` data.
-
-        Handles three types of lines:
-        - Metadata:  ``#key:value``
-        - Import:    ``#import filename.tas``
-        - Frame:     ``NUMBER:BUTTON1,BUTTON2,...``
-
-        Args:
-            line (str):   The line to parse (already stripped).
-            _depth (int): Recursion depth for nested imports.
-        """
         line = line.strip()
-        if not line:
-            return
-
+        if not line: return
         if line.startswith('#'):
-            content = line[1:]
-
-            # Handle #import directive
-            if content.startswith('import'):
-                parts = content.split(None, 1)
-                if len(parts) >= 2:
-                    macro_file = parts[1].strip()
-                    self._load_macro(macro_file, _depth)
+            c = line[1:]
+            if c.startswith('import'):
+                p = c.split(None, 1)
+                if len(p) >= 2: self._load_macro(p[1].strip(), _depth)
                 return
-
-            # Handle metadata header: #key:value
-            if ':' in content:
-                key, val = content.split(':', 1)
-                key, val = key.strip(), val.strip()
-                if key == 'input':
-                    self.input_method = val
-                elif key == 'created':
-                    self.created = val
-                elif key == 'total_frames':
-                    try:
-                        self.total_frames = int(val)
-                    except ValueError:
-                        pass
-                elif key == 'rerecords':
-                    try:
-                        self.rerecords = int(val)
-                    except ValueError:
-                        pass
-
+            if ':' in c:
+                k, v = c.split(':', 1); k, v = k.strip(), v.strip()
+                if k == 'input': self.input_method = v
+                elif k == 'created': self.created = v
+                elif k == 'total_frames':
+                    try: self.total_frames = int(v)
+                    except: pass
+                elif k == 'rerecords':
+                    try: self.rerecords = int(v)
+                    except: pass
         elif ':' in line:
-            # Frame data line: NUMBER:BUTTON1,BUTTON2,...
-            parts = line.split(':', 1)
+            p = line.split(':', 1)
             try:
-                n = int(parts[0])
-                btn_str = parts[1].strip()
-                if btn_str:
-                    self.frames[n] = [
-                        x.strip() for x in btn_str.split(',') if x.strip()
-                    ]
+                n = int(p[0]); bs = parse_button_string(p[1].strip())
+                if bs: self.frames[n] = bs
                 self.total_frames = max(self.total_frames, n + 1)
-            except ValueError:
-                pass
+            except: pass
 
-    def _load_macro(self, macro_file, _depth):
-        """Load a macro file and register its frames.
-
-        Search order:
-        1. Current working directory.
-        2. ``~/.clienter-tas/macros/``
-        3. ``~/.clienter-tas/tas/``
-
-        If the macro file itself contains ``@references``, those
-        nested macros are resolved recursively.
-
-        Args:
-            macro_file (str): Filename of the macro (e.g., ``'movement.tas'``).
-            _depth (int):     Recursion depth counter (max 5).
-        """
-        macro_name = Path(macro_file).stem  # movement.tas -> movement
-
-        # Ensure .tas extension
-        if not macro_file.endswith('.tas'):
-            search_names = [macro_file + '.tas', macro_file]
-        else:
-            search_names = [macro_file]
-
-        # Build search path list
-        search_dirs = [Path('.'), STORAGE_MACROS, STORAGE_TAS]
-        if os.path.dirname(macro_file):
-            search_dirs = [Path(os.path.dirname(macro_file))]
-
-        # Search for the file
-        macro_path = None
-        for directory in search_dirs:
-            for name in search_names:
-                candidate = directory / name
-                if candidate.exists():
-                    macro_path = candidate
-                    break
-            if macro_path:
-                break
-
-        if macro_path is None:
-            warn(f"Macro file not found: {macro_file}")
-            warn(f"  Searched in: cwd, {STORAGE_MACROS}, {STORAGE_TAS}")
-            return
-
-        # Load and register the macro
-        macro_data = TasData.load(str(macro_path), _depth=_depth + 1)
-
-        if not macro_data.frames:
-            warn(f"Macro is empty: {macro_file}")
-            return
-
-        # Recursively resolve any @references inside the macro itself
-        if macro_data.has_macros():
-            macro_data.frames = macro_data.resolve_macros()
-
-        self.macros[macro_name] = macro_data.frames
-        if macro_file not in self.imports:
-            self.imports.append(macro_file)
+    def _load_macro(self, mf, _depth):
+        mn = Path(mf).stem
+        names = [mf + '.tas', mf] if not mf.endswith('.tas') else [mf]
+        dirs = [Path('.'), STORAGE_MACROS, STORAGE_TAS]
+        if os.path.dirname(mf): dirs = [Path(os.path.dirname(mf))]
+        mp = None
+        for d in dirs:
+            for n in names:
+                c = d / n
+                if c.exists(): mp = c; break
+            if mp: break
+        if mp is None: warn(f"Macro file not found: {mf}"); return
+        md = TasData.load(str(mp), _depth=_depth+1)
+        if not md.frames: warn(f"Macro empty: {mf}"); return
+        if md.has_macros(): md.frames = md.resolve_macros()
+        self.macros[mn] = md.frames
+        if mf not in self.imports: self.imports.append(mf)
 
     @staticmethod
     def list_macros():
-        """Discover all macro files in ``~/.clienter-tas/macros/``.
-
-        Returns:
-            list[tuple[str, Path, dict]]: A list of
-            ``(name, filepath, metadata)`` tuples where metadata
-            contains ``'frames'``, ``'input'``, and ``'size'`` keys.
-        """
-        ensure_storage()
-        results = []
-        if not STORAGE_MACROS.exists():
-            return results
+        ensure_storage(); results = []
+        if not STORAGE_MACROS.exists(): return results
         for f in sorted(STORAGE_MACROS.iterdir()):
             if f.is_file() and f.suffix == '.tas':
-                name = f.stem
                 try:
-                    data = TasData.load(str(f))
-                    results.append((name, f, {
-                        'frames': len(data.frames),
-                        'input': data.input_method,
-                        'size': f.stat().st_size,
-                    }))
-                except Exception:
-                    results.append((name, f, {
-                        'frames': 0, 'input': '?', 'size': 0
-                    }))
+                    d = TasData.load(str(f))
+                    results.append((f.stem, f, {'frames': len(d.frames), 'input': d.input_method, 'size': f.stat().st_size}))
+                except:
+                    results.append((f.stem, f, {'frames': 0, 'input': '?', 'size': 0}))
         return results
 
 
 # ════════════════════════════════════════════════════════════════
-#  EXECUTOR TEMPLATE
-#  This code is embedded inside every auto-executable .tas file.
-#  It auto-installs pynput, shows a countdown, and simulates
-#  real keypresses at 60 FPS.
+#  EXECUTOR TEMPLATE (embedded in standalone .tas files)
 # ════════════════════════════════════════════════════════════════
 
-EXEC_HEADER = r'''#!/usr/bin/env python3
-import sys, time, subprocess
+EXEC_HEADER = """\
+#!/usr/bin/env python3
+import sys,time,subprocess
 try:
-    from pynput.keyboard import Controller as _KB, Key
-    from pynput.mouse import Controller as _MB, Button
+ from pynput.keyboard import Controller as _KB,Key
 except ImportError:
-    print("\n  Installing pynput...")
-    try:
-        subprocess.check_call([sys.executable,"-m","pip","install","pynput","-q"])
-        from pynput.keyboard import Controller as _KB, Key
-        from pynput.mouse import Controller as _MB, Button
-    except Exception as e:
-        print(f"\n  ERROR: {e}"); print("  pip install pynput"); sys.exit(1)
+ print("\\n  Installing pynput...");subprocess.check_call([sys.executable,"-m","pip","install","pynput","-q"])
+ from pynput.keyboard import Controller as _KB,Key
+try:
+ import pyautogui as _PG;_PG.FAILSAFE=False;_PG.PAUSE=0
+except ImportError:
+ print("\\n  Installing pyautogui...");subprocess.check_call([sys.executable,"-m","pip","install","pyautogui","-q"])
+ import pyautogui as _PG;_PG.FAILSAFE=False;_PG.PAUSE=0
 _KM={'UP':Key.up,'DOWN':Key.down,'LEFT':Key.left,'RIGHT':Key.right,'ENTER':Key.enter,'SPACE':Key.space,'ESC':Key.esc,'SHIFT':Key.shift,'LSHIFT':Key.shift_l,'RSHIFT':Key.shift_r,'CTRL':Key.ctrl,'LCTRL':Key.ctrl_l,'RCTRL':Key.ctrl_r,'ALT':Key.alt,'LALT':Key.alt_l,'RALT':Key.alt_r,'TAB':Key.tab,'BACKSPACE':Key.backspace,'DELETE':Key.delete,'INSERT':Key.insert,'CAPSLOCK':Key.caps_lock,'HOME':Key.home,'END':Key.end,'PAGEUP':Key.page_up,'PAGEDOWN':Key.page_down}
 for _i in range(1,13):_KM[f'F{_i}']=getattr(Key,f'f{_i}')
-_MM={'MOUSE1':Button.left,'MOUSE2':Button.right,'MOUSE3':Button.middle}
-'''
+_MM={'MOUSE1':'left','MOUSE2':'right','MOUSE3':'middle'}
+"""
 
-EXEC_FOOTER = r'''
-def _res(btn):
-    u=btn.upper()
-    if u=='MWHEELUP':return('scroll',1)
-    if u=='MWHEELDOWN':return('scroll',-1)
-    if u in _MM:return('m',_MM[u])
-    if u in _KM:return('k',_KM[u])
-    return('k',btn)
-def _parse(text):
-    f={}
-    for line in text.strip().split('\n'):
-        line=line.strip()
-        if not line or line.startswith('#'):continue
-        if ':' in line:
-            p=line.split(':',1)
-            try:
-                n=int(p[0]);bs=[b.strip() for b in p[1].split(',') if b.strip()]
-                if bs:f[n]=bs
-            except:pass
-    return f
+EXEC_FOOTER = """\
+def _pb(s):
+ r=[];c="";d=0
+ for ch in s:
+  if ch=='(':d+=1;c+=ch
+  elif ch==')':d-=1;c+=ch
+  elif ch==','and d==0:
+   if c.strip():r.append(c.strip());c=""
+  else:c+=ch
+ if c.strip():r.append(c.strip())
+ return r
+def _pa(t):
+ f={}
+ for l in t.strip().split('\\n'):
+  l=l.strip()
+  if not l or l.startswith('#'):continue
+  if ':' in l:
+   p=l.split(':',1)
+   try:n=int(p[0]);bs=_pb(p[1]);f[n]=bs if bs else f.get(n)
+   except:pass
+ return {k:v for k,v in f.items() if v}
+def _mm(b):
+ try:
+  i=b.index('(')+1;j=b.rindex(')');p=b[i:j].split(',')
+  if len(p)==2:_PG.moveTo(int(p[0].strip()),int(p[1].strip()))
+ except Exception as e:print(f'  Move err: {e}')
+def _pw(t):
+ while True:
+  r=t-time.perf_counter()
+  if r<=0:return
+  if r>0.004:time.sleep(r-0.002)
 def main():
-    timer=3.0;mode="tap"
-    for a in sys.argv[1:]:
-        if a.lower() in("tap","hold"):mode=a.lower()
-        else:
-            try:timer=float(a)
-            except:pass
-    frames=_parse(_FD)
-    if not frames:print('  No frames.');return
-    mf=max(frames.keys())
-    print(f'\n  cTas executor v4.3')
-    print(f'  Frames:{len(frames)} | Duration:{mf/60:.2f}s | Mode:{mode}')
-    if timer>0:
-        print(f'\n  Switch to the game window!\n')
-        t0=time.time()
-        while True:
-            rem=max(0,timer-(time.time()-t0));pct=1-(rem/timer) if timer>0 else 1
-            fl=int(30*pct);bar=chr(9608)*fl+chr(9617)*(30-fl)
-            print(f'\r  {bar} {rem:5.1f}s',end='',flush=True)
-            if rem<=0:break
-            time.sleep(0.05)
-        print(f'\n\n  Executing ({mode})...\n')
-    kb=_KB();ms=_MB();total=0;t0=time.time()
-    def dp(k):
-        try:
-            if k[0]=='k':kb.press(k[1])
-            else:ms.press(k[1])
-        except:pass
-    def dr(k):
-        try:
-            if k[0]=='k':kb.release(k[1])
-            else:ms.release(k[1])
-        except:pass
-    if mode=="hold":
-        pressed=set()
-        for fr in range(mf+1):
-            fs=time.time();cur=frames.get(fr,[]);need=set();scrolls=[]
-            for btn in cur:
-                r=_res(btn)
-                if r[0]=='scroll':scrolls.append(r[1])
-                else:need.add(r)
-            for k in(pressed-need):dr(k)
-            for k in(need-pressed):dp(k)
-            for s in scrolls:
-                try:ms.scroll(0,s)
-                except:pass
-            pressed=need
-            if cur:
-                el=time.time()-t0;total+=len(cur)
-                bs=','.join(sorted(cur))
-                print(f'  [{el:7.3f}s] Frame {fr:6d}  [{bs}]')
-            dt=1.0/60.0-(time.time()-fs)
-            if dt>0:time.sleep(dt)
-        for k in pressed:dr(k)
-    else:
-        for fr in range(mf+1):
-            fs=time.time();cur=frames.get(fr,[]);keys=[];scrolls=[]
-            for btn in cur:
-                r=_res(btn)
-                if r[0]=='scroll':scrolls.append(r[1])
-                else:keys.append(r)
-            for k in keys:dp(k)
-            for s in scrolls:
-                try:ms.scroll(0,s)
-                except:pass
-            if cur:
-                el=time.time()-t0;total+=len(cur)
-                bs=','.join(sorted(cur))
-                print(f'  [{el:7.3f}s] Frame {fr:6d}  [{bs}]')
-            dt=1.0/60.0-(time.time()-fs)
-            if dt>0:time.sleep(dt)
-            for k in keys:dr(k)
-    tt=time.time()-t0
-    print(f'\n  Done! {total} inputs in {tt:.2f}s')
+ timer=3.0;mode="tap";sync=False
+ for a in sys.argv[1:]:
+  al=a.lower()
+  if al in("tap","hold"):mode=al
+  elif al=="sync":sync=True
+  else:
+   try:timer=float(a)
+   except:pass
+ frames=_pa(_FD)
+ if not frames:print('  No frames.');return
+ mf=max(frames.keys());ms=mode+("+sync" if sync else "")
+ print(f'\\n  cTas executor v4.6\\n  Frames:{len(frames)} | Duration:{mf/60:.2f}s | Mode:{ms}')
+ if sync:print(f'  Timing: deterministic')
+ if timer>0:
+  print(f'\\n  Switch to the game window!\\n');t0=time.perf_counter()
+  while True:
+   rem=max(0,timer-(time.perf_counter()-t0));pct=1-(rem/timer) if timer>0 else 1
+   fl=int(30*pct);print(f'\\r  {chr(9608)*fl}{chr(9617)*(30-fl)} {rem:5.1f}s',end='',flush=True)
+   if rem<=0:break
+   time.sleep(0.05)
+  print(f'\\n\\n  Executing ({ms})...\\n')
+ fd=1.0/60.0;kb=_KB();total=0;t0=time.perf_counter();drifts=[]
+ def _do(cur):
+  nonlocal total;kl=[];ml=[];sl=[]
+  for b in cur:
+   u=b.upper()
+   if u.startswith('MOUSEMOVE('):_mm(b)
+   elif u=='MWHEELUP':sl.append(1)
+   elif u=='MWHEELDOWN':sl.append(-1)
+   elif u in _MM:ml.append(_MM[u])
+   elif u in _KM:kl.append(_KM[u])
+   else:kl.append(b)
+  for k in kl:
+   try:kb.press(k)
+   except:pass
+  for b in ml:
+   try:_PG.mouseDown(button=b)
+   except:pass
+  for s in sl:_PG.scroll(s)
+  total+=len(cur);return kl,ml
+ def _re(kl,ml):
+  for k in kl:
+   try:kb.release(k)
+   except:pass
+  for b in ml:
+   try:_PG.mouseUp(button=b)
+   except:pass
+ if sync:
+  if mode=="hold":
+   pk=[];pm=[]
+   for fr in range(mf+1):
+    _pw(t0+fr*fd);cur=frames.get(fr,[])
+    if set(cur)!=set(frames.get(fr-1,[])): _re(pk,pm);pk,pm=_do(cur)
+    a=time.perf_counter()-t0;d=(a-fr*fd)*1000;drifts.append(abs(d))
+    if cur:print(f'  [{a:7.3f}s] Frame {fr:6d}  [{",".join(sorted(cur))}]  {d:+.2f}ms')
+   _re(pk,pm)
+  else:
+   for fr in range(mf+1):
+    _pw(t0+fr*fd);cur=frames.get(fr,[]);kl,ml=_do(cur)
+    a=time.perf_counter()-t0;d=(a-fr*fd)*1000;drifts.append(abs(d))
+    if cur:print(f'  [{a:7.3f}s] Frame {fr:6d}  [{",".join(sorted(cur))}]  {d:+.2f}ms')
+    _re(kl,ml)
+ else:
+  if mode=="hold":
+   pk=[];pm=[]
+   for fr in range(mf+1):
+    fs=time.perf_counter();cur=frames.get(fr,[])
+    if set(cur)!=set(frames.get(fr-1,[])): _re(pk,pm);pk,pm=_do(cur)
+    if cur:el=time.perf_counter()-t0;print(f'  [{el:7.3f}s] Frame {fr:6d}  [{",".join(sorted(cur))}]')
+    _pw(fs+fd)
+   _re(pk,pm)
+  else:
+   for fr in range(mf+1):
+    fs=time.perf_counter();cur=frames.get(fr,[]);kl,ml=_do(cur)
+    if cur:el=time.perf_counter()-t0;print(f'  [{el:7.3f}s] Frame {fr:6d}  [{",".join(sorted(cur))}]')
+    _pw(fs+fd);_re(kl,ml)
+ tt=time.perf_counter()-t0
+ print(f'\\n  Done! {total} inputs in {tt:.2f}s')
+ if drifts:
+  avg=sum(drifts)/len(drifts);mx=max(drifts);late=sum(1 for d in drifts if d>1.0)
+  print(f'  Timing: avg={avg:.3f}ms max={mx:.3f}ms late={late}')
 if __name__=='__main__':
-    try:main()
-    except KeyboardInterrupt:print('\n  Interrupted.')
-'''
+ try:main()
+ except KeyboardInterrupt:print('\\n  Interrupted.')
+"""
 
 
 # ════════════════════════════════════════════════════════════════
 #  UTILITY FUNCTIONS
 # ════════════════════════════════════════════════════════════════
 
+def parse_button_string(btn_str):
+    r = []; c = ""; d = 0
+    for ch in btn_str:
+        if ch == '(':    d += 1; c += ch
+        elif ch == ')':  d -= 1; c += ch
+        elif ch == ',' and d == 0:
+            t = c.strip()
+            if t: r.append(t)
+            c = ""
+        else: c += ch
+    t = c.strip()
+    if t: r.append(t)
+    return r
+
+
 def validate(raw):
-    """Parse a raw input string into a list of button names.
-
-    Splits the input by commas, spaces, or ``+`` signs.
-    Removes exact duplicates while preserving order.
-    A leading ``\\`` escapes the next token (prevents it from being
-    interpreted as a command).
-
-    Args:
-        raw (str): The user's raw input string.
-
-    Returns:
-        list[str]: De-duplicated button names.
-
-    Example:
-        >>> validate("DOWN,ENTER")
-        ['DOWN', 'ENTER']
-        >>> validate("A A B")
-        ['A', 'B']
-    """
     raw = raw.strip()
-    if not raw:
-        return []
-    for separator in [',', '+']:
-        raw = raw.replace(separator, ' ')
-    result = []
-    seen = []
-    for token in raw.split():
-        token = token.strip()
-        if not token:
-            continue
-        # Leading backslash escapes the token
-        if token.startswith('\\'):
-            token = token[1:]
-        if not token:
-            continue
-        upper = token.upper()
-        if upper in seen:
-            continue
-        seen.append(upper)
-        result.append(token)
-    return result
+    if not raw: return []
+    raw = raw.replace('+', ' ')
+    mp = {}; cnt = [0]
+    def prot(m):
+        ph = f"\x00MM{cnt[0]}\x00"; mp[ph] = m.group(0); cnt[0] += 1; return ph
+    rp = re.sub(r'MOUSEMOVE\s*$$[^)]*$$', prot, raw, flags=re.IGNORECASE)
+    rp = rp.replace(',', ' ')
+    r = []; seen = []
+    for tok in rp.split():
+        tok = tok.strip()
+        if not tok: continue
+        if tok.startswith('\\'): tok = tok[1:]
+        if not tok: continue
+        for ph, orig in mp.items():
+            if ph in tok: tok = tok.replace(ph, orig)
+        u = tok.upper()
+        if u in seen: continue
+        seen.append(u); r.append(tok)
+    return r
 
 
 def parse_inline_frames(strings):
-    """Parse a list of inline frame strings into a ``TasData`` object.
-
-    Args:
-        strings (list[str]):  List of ``"FRAME:BUTTON1,BUTTON2,..."``
-            strings, e.g. ``["0:ENTER", "10:DOWN,ENTER"]``.
-
-    Returns:
-        TasData: An instance with ``frames`` populated.
-    """
     data = TasData()
     for s in strings:
-        if ':' not in s:
-            continue
-        parts = s.split(':', 1)
+        if ':' not in s: continue
+        p = s.split(':', 1)
         try:
-            n = int(parts[0])
-            btns = [b.strip() for b in parts[1].split(',') if b.strip()]
-            if btns:
-                data.frames[n] = btns
+            n = int(p[0]); bs = parse_button_string(p[1])
+            if bs: data.frames[n] = bs
             data.total_frames = max(data.total_frames, n + 1)
-        except ValueError:
-            warn(f"Ignored (not a valid frame): {s}")
+        except: warn(f"Ignored: {s}")
     return data
 
 
 def resolve_tas_path(filename):
-    """Search for a ``.tas`` file in CWD first, then in storage.
-
-    Args:
-        filename (str): Name or path of the ``.tas`` file.
-
-    Returns:
-        str or None: The resolved filesystem path, or ``None`` if
-        the file was not found in either location.
-    """
-    # Try exact path
-    if os.path.exists(filename):
-        return filename
-    # Try in storage/tas/
+    if os.path.exists(filename): return filename
     alt = STORAGE_TAS / filename
-    if alt.exists():
-        return str(alt)
-    # Try with .tas extension appended
+    if alt.exists(): return str(alt)
     if not filename.endswith('.tas'):
         alt = STORAGE_TAS / (filename + '.tas')
-        if alt.exists():
-            return str(alt)
-        if os.path.exists(filename + '.tas'):
-            return filename + '.tas'
+        if alt.exists(): return str(alt)
+        if os.path.exists(filename + '.tas'): return filename + '.tas'
     return None
 
 
-def clear():
-    """Clear the terminal screen."""
-    os.system('cls' if os.name == 'nt' else 'clear')
+# ── Controller button classification ───────────────────────────
+
+CTRL_DIGITAL = {'A', 'B', 'X', 'Y', 'LB', 'RB', 'LS', 'RS',
+                'BACK', 'START', 'GUIDE',
+                'DPAD_UP', 'DPAD_DOWN', 'DPAD_LEFT', 'DPAD_RIGHT'}
+CTRL_ANALOG_PREFIXES = ('LSTICK(', 'RSTICK(', 'LT(', 'RT(')
+CTRL_TRIGGERS = {'LT', 'RT'}
 
 
-def banner():
-    """Print the cTas ASCII banner to stdout."""
-    print(f"""{C.CY}{C.B}
-   \u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557
-   \u2551     cTas v{VERSION}                      \u2551
-   \u2551     clienter-tas CLI                  \u2551
-   \u255a\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255d{C.RST}
-""")
+def is_controller_button(btn):
+    u = btn.upper()
+    if u in CTRL_DIGITAL or u in CTRL_TRIGGERS: return True
+    return u.startswith(CTRL_ANALOG_PREFIXES)
 
 
-def show_list(data, current_frame=None, context=10):
-    """Display recorded frames with context around a highlighted frame.
+# ════════════════════════════════════════════════════════════════
+#  INPUT BACKEND SYSTEM
+# ════════════════════════════════════════════════════════════════
 
-    Args:
-        data (TasData):     The recording data.
-        current_frame (int): Frame number to highlight with ``\u25b6``.
-        context (int):      How many frames to show on each side.
-    """
-    if not data.frames:
-        print(f"  {C.DIM}(no frames){C.RST}")
-        return
-    sorted_frames = sorted(data.frames)
+class InputBackend(ABC):
+    """Abstract base for all input backends."""
+    NAME = "base"
+    DESCRIPTION = ""
+    CAN_RECORD = False
+    CAN_EXECUTE = False
 
-    if current_frame is not None:
-        visible = [n for n in sorted_frames if abs(n - current_frame) <= context]
-        if not visible:
-            visible = sorted_frames[-context:]
-    else:
-        visible = sorted_frames[-30:]
+    def is_available(self):
+        return False
 
-    # Show ellipsis for earlier frames
-    if visible and visible[0] > sorted_frames[0]:
-        earlier = len([n for n in sorted_frames if n < visible[0]])
-        print(f"  {C.DIM}  ... ({earlier} earlier){C.RST}")
+    def install_hint(self):
+        return ""
 
-    for n in visible:
-        btn_str = f"{C.G}{C.B}[{','.join(data.frames[n])}]{C.RST}"
-        marker = f"{C.Y} \u25b6{C.RST}" if n == current_frame else "  "
-        print(f"  {marker}{C.CY}Frame[{C.B}{n}{C.RST}{C.CY}]{C.RST} = {btn_str}")
+    def get_capabilities(self):
+        return []
 
-    # Show ellipsis for later frames
-    if visible and visible[-1] < sorted_frames[-1]:
-        later = len([n for n in sorted_frames if n > visible[-1]])
-        print(f"  {C.DIM}  ... ({later} later){C.RST}")
-    print(f"\n  {C.DIM}Total: {len(data.frames)} | "
-          f"Last: Frame[{sorted_frames[-1]}]{C.RST}")
+    # ── Recording ──
+    def poll(self):
+        """Return dict: {'buttons': set, 'sticks': {'LSTICK':(x,y),...}, 'triggers': {'LT':v,...}}"""
+        return {'buttons': set(), 'sticks': {}, 'triggers': {}}
 
+    # ── Execution ──
+    def execute_frame(self, buttons):
+        """Execute a list of buttons. Returns (released_data,)."""
+        return (None,)
+
+    def release_frame(self, data):
+        """Release what execute_frame held."""
+        pass
+
+    def reset(self):
+        """Reset controller to neutral."""
+        pass
+
+    def cleanup(self):
+        pass
+
+
+# ── Keyboard Backend ───────────────────────────────────────────
+
+class KeyboardBackend(InputBackend):
+    NAME = "keyboard"
+    DESCRIPTION = "Keyboard + mouse via pynput + pyautogui"
+    CAN_RECORD = True
+    CAN_EXECUTE = True
+
+    KEY_MAP = {
+        'UP': 'Key.up', 'DOWN': 'Key.down', 'LEFT': 'Key.left', 'RIGHT': 'Key.right',
+        'ENTER': 'Key.enter', 'SPACE': 'Key.space', 'ESC': 'Key.esc',
+        'SHIFT': 'Key.shift', 'LSHIFT': 'Key.shift_l', 'RSHIFT': 'Key.shift_r',
+        'CTRL': 'Key.ctrl', 'LCTRL': 'Key.ctrl_l', 'RCTRL': 'Key.ctrl_r',
+        'ALT': 'Key.alt', 'LALT': 'Key.alt_l', 'RALT': 'Key.alt_r',
+        'TAB': 'Key.tab', 'BACKSPACE': 'Key.backspace', 'DELETE': 'Key.delete',
+        'INSERT': 'Key.insert', 'CAPSLOCK': 'Key.caps_lock',
+        'HOME': 'Key.home', 'END': 'Key.end',
+        'PAGEUP': 'Key.page_up', 'PAGEDOWN': 'Key.page_down',
+    }
+    MOUSE_MAP = {'MOUSE1': 'left', 'MOUSE2': 'right', 'MOUSE3': 'middle'}
+
+    def __init__(self):
+        self._kb = None
+        self._pga = None
+        self._key_map = {}
+        self._ready = False
+
+    def is_available(self):
+        try:
+            from pynput.keyboard import Controller, Key
+            import pyautogui
+            return True
+        except ImportError:
+            return False
+
+    def install_hint(self):
+        return "pip install pynput pyautogui"
+
+    def _ensure(self):
+        if self._ready: return True
+        try:
+            from pynput.keyboard import Controller, Key
+            import pyautogui as pga
+            pga.FAILSAFE = False; pga.PAUSE = 0
+            self._kb = Controller()
+            self._pga = pga
+            km = {}
+            for name, attr in self.KEY_MAP.items():
+                parts = attr.split('.')
+                km[name] = getattr(Key, parts[1])
+            for i in range(1, 13):
+                km[f'F{i}'] = getattr(Key, f'f{i}')
+            self._key_map = km
+            self._ready = True
+            return True
+        except Exception:
+            return False
+
+    def get_capabilities(self):
+        return ['keyboard', 'mouse', 'MOUSEMOVE', 'MWHEELUP', 'MWHEELDOWN']
+
+    def execute_frame(self, buttons):
+        if not self._ensure(): return (None,)
+        kb_list = []; ms_list = []; scroll_list = []
+        for btn in buttons:
+            u = btn.upper()
+            if u.startswith('MOUSEMOVE('):
+                try:
+                    inner = btn[btn.index('(')+1:btn.rindex(')')]
+                    p = inner.split(',')
+                    if len(p) == 2: self._pga.moveTo(int(p[0].strip()), int(p[1].strip()))
+                except Exception as e: print(f"  Move err: {e}")
+            elif u == 'MWHEELUP': scroll_list.append(1)
+            elif u == 'MWHEELDOWN': scroll_list.append(-1)
+            elif u in self.MOUSE_MAP: ms_list.append(self.MOUSE_MAP[u])
+            elif u in self._key_map: kb_list.append(self._key_map[u])
+            else: kb_list.append(btn)
+        for k in kb_list:
+            try: self._kb.press(k)
+            except: pass
+        for b in ms_list:
+            try: self._pga.mouseDown(button=b)
+            except: pass
+        for s in scroll_list: self._pga.scroll(s)
+        return (kb_list, ms_list)
+
+    def release_frame(self, data):
+        if not self._ready or data is None: return
+        kb_list, ms_list = data
+        for k in kb_list:
+            try: self._kb.release(k)
+            except: pass
+        for b in ms_list:
+            try: self._pga.mouseUp(button=b)
+            except: pass
+
+    def get_mouse_position(self):
+        if not self._ensure(): return (0, 0)
+        try:
+            x, y = self._pga.position()
+            return (int(x), int(y))
+        except: return (0, 0)
+
+    def cleanup(self):
+        self._ready = False
+
+
+# ── XInput Backend (Windows) ───────────────────────────────────
+
+class XInputBackend(InputBackend):
+    NAME = "xinput"
+    DESCRIPTION = "Xbox controller via XInput (Windows, recording)"
+    CAN_RECORD = True
+    CAN_EXECUTE = False
+
+    XINPUT_BUTTONS = {
+        'DPAD_UP': 0x0001, 'DPAD_DOWN': 0x0002,
+        'DPAD_LEFT': 0x0004, 'DPAD_RIGHT': 0x0008,
+        'START': 0x0010, 'BACK': 0x0020,
+        'LS': 0x0040, 'RS': 0x0080,
+        'LB': 0x0100, 'RB': 0x0200,
+        'GUIDE': 0x0400,
+        'A': 0x1000, 'B': 0x2000, 'X': 0x4000, 'Y': 0x8000,
+    }
+
+    def __init__(self):
+        self._lib = None
+        self._state = None
+        self._available = False
+        self._cid = 0
+        if os.name == 'nt':
+            try:
+                self._lib = ctypes.windll.xinput
+                self._state = _XINPUT_STATE()
+                self._available = True
+            except: pass
+
+    def is_available(self):
+        if not self._available: return False
+        r = self._lib.XInputGetState(self._cid, ctypes.byref(self._state))
+        return r == 0
+
+    def install_hint(self):
+        return "Connect an Xbox controller (Windows only)"
+
+    def get_capabilities(self):
+        return ['A', 'B', 'X', 'Y', 'LB', 'RB', 'LT', 'RT',
+                'LS', 'RS', 'BACK', 'START', 'GUIDE',
+                'DPAD_UP', 'DPAD_DOWN', 'DPAD_LEFT', 'DPAD_RIGHT',
+                'LSTICK(x,y)', 'RSTICK(x,y)']
+
+    def poll(self):
+        r = self._lib.XInputGetState(self._cid, ctypes.byref(self._state))
+        if r != 0: return None
+        gp = self._state.Gamepad
+        buttons = set()
+        for name, flag in self.XINPUT_BUTTONS.items():
+            if gp.wButtons & flag: buttons.add(name)
+        sticks = {}
+        lx = max(-1.0, min(1.0, gp.sThumbLX / 32767.0))
+        ly = max(-1.0, min(1.0, gp.sThumbLY / 32767.0))
+        rx = max(-1.0, min(1.0, gp.sThumbRX / 32767.0))
+        ry = max(-1.0, min(1.0, gp.sThumbRY / 32767.0))
+        if abs(lx) > 0.15 or abs(ly) > 0.15:
+            sticks['LSTICK'] = (round(lx, 3), round(ly, 3))
+        if abs(rx) > 0.15 or abs(ry) > 0.15:
+            sticks['RSTICK'] = (round(rx, 3), round(ry, 3))
+        triggers = {}
+        lt = gp.bLeftTrigger / 255.0
+        rt = gp.bRightTrigger / 255.0
+        if lt > 0.1: triggers['LT'] = round(lt, 3)
+        if rt > 0.1: triggers['RT'] = round(rt, 3)
+        return {'buttons': buttons, 'sticks': sticks, 'triggers': triggers}
+
+
+# XInput ctypes structures (Windows only)
+if os.name == 'nt':
+    class _XINPUT_GAMEPAD(ctypes.Structure):
+        _fields_ = [
+            ("wButtons", ctypes.c_ushort),
+            ("bLeftTrigger", ctypes.c_ubyte),
+            ("bRightTrigger", ctypes.c_ubyte),
+            ("sThumbLX", ctypes.c_short),
+            ("sThumbLY", ctypes.c_short),
+            ("sThumbRX", ctypes.c_short),
+            ("sThumbRY", ctypes.c_short),
+        ]
+
+    class _XINPUT_STATE(ctypes.Structure):
+        _fields_ = [
+            ("dwPacketNumber", ctypes.c_ulong),
+            ("Gamepad", _XINPUT_GAMEPAD),
+        ]
+
+    class _XINPUT_VIBRATION(ctypes.Structure):
+        _fields_ = [
+            ("wLeftMotorSpeed", ctypes.c_ushort),
+            ("wRightMotorSpeed", ctypes.c_ushort),
+        ]
+
+
+# ── VGamepad Backend (Virtual Xbox 360) ────────────────────────
+
+class VGamepadBackend(InputBackend):
+    NAME = "vgamepad"
+    DESCRIPTION = "Virtual Xbox 360 controller via vgamepad library"
+    CAN_RECORD = False
+    CAN_EXECUTE = True
+
+    def __init__(self):
+        self._gp = None
+        self._vg = None
+        self._btn_map = {}
+
+    def is_available(self):
+        try:
+            import vgamepad as vg
+            return True
+        except ImportError:
+            return False
+
+    def install_hint(self):
+        return "pip install vgamepad && install ViGEmBus driver"
+
+    def _ensure(self):
+        if self._gp: return True
+        try:
+            import vgamepad as vg
+            self._vg = vg
+            self._gp = vg.VX360Gamepad()
+            self._btn_map = {
+                'A': vg.XUSB_BUTTON.XUSB_GAMEPAD_A,
+                'B': vg.XUSB_BUTTON.XUSB_GAMEPAD_B,
+                'X': vg.XUSB_BUTTON.XUSB_GAMEPAD_X,
+                'Y': vg.XUSB_BUTTON.XUSB_GAMEPAD_Y,
+                'LB': vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_SHOULDER,
+                'RB': vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_SHOULDER,
+                'BACK': vg.XUSB_BUTTON.XUSB_GAMEPAD_BACK,
+                'START': vg.XUSB_BUTTON.XUSB_GAMEPAD_START,
+                'LS': vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB,
+                'RS': vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_THUMB,
+                'DPAD_UP': vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_UP,
+                'DPAD_DOWN': vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_DOWN,
+                'DPAD_LEFT': vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_LEFT,
+                'DPAD_RIGHT': vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_RIGHT,
+                'GUIDE': vg.XUSB_BUTTON.XUSB_GAMEPAD_GUIDE,
+            }
+            return True
+        except: return False
+
+    def get_capabilities(self):
+        return list(self.XINPUT_BUTTONS.keys()) if hasattr(self, 'XINPUT_BUTTONS') else list(CTRL_DIGITAL) + ['LSTICK(x,y)', 'RSTICK(x,y)', 'LT(v)', 'RT(v)']
+
+    def _parse_analog(self, btn):
+        u = btn.upper()
+        if u.startswith('LSTICK('):
+            inner = btn[btn.index('(')+1:btn.rindex(')')].split(',')
+            if len(inner) == 2:
+                self._gp.left_joystick_float(x_value_float=float(inner[0].strip()),
+                                              y_value_float=float(inner[1].strip()))
+        elif u.startswith('RSTICK('):
+            inner = btn[btn.index('(')+1:btn.rindex(')')].split(',')
+            if len(inner) == 2:
+                self._gp.right_joystick_float(x_value_float=float(inner[0].strip()),
+                                               y_value_float=float(inner[1].strip()))
+        elif u.startswith('LT('):
+            inner = btn[btn.index('(')+1:btn.rindex(')')]
+            self._gp.left_trigger_float(value_float=float(inner.strip()))
+        elif u == 'LT':
+            self._gp.left_trigger_float(value_float=1.0)
+        elif u.startswith('RT('):
+            inner = btn[btn.index('(')+1:btn.rindex(')')]
+            self._gp.right_trigger_float(value_float=float(inner.strip()))
+        elif u == 'RT':
+            self._gp.right_trigger_float(value_float=1.0)
+
+    def execute_frame(self, buttons):
+        if not self._ensure(): return (None,)
+        pressed = []
+        for btn in buttons:
+            u = btn.upper()
+            if u in self._btn_map:
+                self._gp.press_button(button=self._btn_map[u])
+                pressed.append(u)
+            elif u.startswith(('LSTICK(', 'RSTICK(', 'LT(', 'RT(')) or u in ('LT', 'RT'):
+                self._parse_analog(btn)
+        self._gp.update()
+        return (pressed,)
+
+    def release_frame(self, data):
+        if not self._gp or data is None: return
+        pressed = data
+        for btn in pressed:
+            if btn in self._btn_map:
+                self._gp.release_button(button=self._btn_map[btn])
+        self._gp.left_joystick_float(0.0, 0.0)
+        self._gp.right_joystick_float(0.0, 0.0)
+        self._gp.left_trigger_float(0.0)
+        self._gp.right_trigger_float(0.0)
+        self._gp.update()
+
+    def reset(self):
+        if self._gp:
+            self._gp.reset()
+            self._gp.update()
+
+    def cleanup(self):
+        if self._gp:
+            try: self._gp.reset(); self._gp.update()
+            except: pass
+            self._gp = None
+
+
+# ── SDL Backend (pygame) ───────────────────────────────────────
+
+class SDLBackend(InputBackend):
+    NAME = "sdl"
+    DESCRIPTION = "Controller input via SDL2 / pygame"
+    CAN_RECORD = True
+    CAN_EXECUTE = False
+
+    BUTTON_MAP = {
+        0: 'A', 1: 'B', 2: 'X', 3: 'Y',
+        4: 'LB', 5: 'RB',
+        6: 'BACK', 7: 'START',
+        9: 'LS', 10: 'RS',
+    }
+    AXIS_MAP = {
+        0: ('LSTICK', 'x'), 1: ('LSTICK', 'y'),
+        2: ('LT', None), 3: ('RSTICK', 'x'), 4: ('RSTICK', 'y'), 5: ('RT', None),
+    }
+
+    def __init__(self):
+        self._joy = None
+        self._pg = None
+
+    def is_available(self):
+        try:
+            import pygame
+            return True
+        except ImportError:
+            return False
+
+    def install_hint(self):
+        return "pip install pygame"
+
+    def _ensure(self):
+        if self._joy: return True
+        try:
+            import pygame
+            self._pg = pygame
+            pygame.init()
+            pygame.joystick.init()
+            if pygame.joystick.get_count() == 0: return False
+            self._joy = pygame.joystick.Joystick(0)
+            self._joy.init()
+            return True
+        except: return False
+
+    def get_capabilities(self):
+        return ['A', 'B', 'X', 'Y', 'LB', 'RB', 'BACK', 'START',
+                'LS', 'RS', 'DPAD_UP', 'DPAD_DOWN', 'DPAD_LEFT', 'DPAD_RIGHT',
+                'LSTICK(x,y)', 'RSTICK(x,y)', 'LT(v)', 'RT(v)']
+
+    def poll(self):
+        if not self._ensure(): return None
+        self._pg.event.pump()
+        buttons = set()
+        for i in range(self._joy.get_numbuttons()):
+            if self._joy.get_button(i):
+                name = self.BUTTON_MAP.get(i, f'B{i}')
+                buttons.add(name)
+        # Hat (DPad)
+        for h in range(self._joy.get_numhats()):
+            hx, hy = self._joy.get_hat(h)
+            if hy > 0: buttons.add('DPAD_UP')
+            if hy < 0: buttons.add('DPAD_DOWN')
+            if hx < 0: buttons.add('DPAD_LEFT')
+            if hx > 0: buttons.add('DPAD_RIGHT')
+        sticks = {}; triggers = {}
+        axes = []
+        for i in range(self._joy.get_numaxes()):
+            axes.append(self._joy.get_axis(i))
+        if len(axes) >= 2:
+            lx, ly = axes[0], axes[1]
+            if abs(lx) > 0.15 or abs(ly) > 0.15:
+                sticks['LSTICK'] = (round(lx, 3), round(ly, 3))
+        if len(axes) >= 5:
+            rx, ry = axes[3], axes[4]
+            if abs(rx) > 0.15 or abs(ry) > 0.15:
+                sticks['RSTICK'] = (round(rx, 3), round(ry, 3))
+        if len(axes) >= 3:
+            lt = (axes[2] + 1.0) / 2.0  # -1..1 -> 0..1
+            if lt > 0.1: triggers['LT'] = round(lt, 3)
+        if len(axes) >= 6:
+            rt = (axes[5] + 1.0) / 2.0
+            if rt > 0.1: triggers['RT'] = round(rt, 3)
+        return {'buttons': buttons, 'sticks': sticks, 'triggers': triggers}
+
+
+# ── ViGEm Backend (Virtual DualShock 4) ────────────────────────
+
+class ViGEmBackend(InputBackend):
+    NAME = "vigem"
+    DESCRIPTION = "Virtual DualShock 4 controller via ViGEmBus"
+    CAN_RECORD = False
+    CAN_EXECUTE = True
+
+    def __init__(self):
+        self._gp = None
+        self._vg = None
+        self._btn_map = {}
+        self._dpad_map = {}
+
+    def is_available(self):
+        try:
+            import vgamepad as vg
+            return True
+        except ImportError:
+            return False
+
+    def install_hint(self):
+        return "pip install vgamepad && install ViGEmBus driver"
+
+    def _ensure(self):
+        if self._gp: return True
+        try:
+            import vgamepad as vg
+            self._vg = vg
+            self._gp = vg.VDS4Gamepad()
+            self._btn_map = {
+                'A': vg.DS4_BUTTONS.DS4_BUTTON_CROSS,
+                'B': vg.DS4_BUTTONS.DS4_BUTTON_CIRCLE,
+                'X': vg.DS4_BUTTONS.DS4_BUTTON_SQUARE,
+                'Y': vg.DS4_BUTTONS.DS4_BUTTON_TRIANGLE,
+                'LB': vg.DS4_BUTTONS.DS4_BUTTON_SHOULDER_LEFT,
+                'RB': vg.DS4_BUTTONS.DS4_BUTTON_SHOULDER_RIGHT,
+                'BACK': vg.DS4_BUTTONS.DS4_BUTTON_SHARE,
+                'START': vg.DS4_BUTTONS.DS4_BUTTON_OPTIONS,
+                'LS': vg.DS4_BUTTONS.DS4_BUTTON_THUMB_LEFT,
+                'RS': vg.DS4_BUTTONS.DS4_BUTTON_THUMB_RIGHT,
+            }
+            self._dpad_map = {
+                'DPAD_UP': vg.DS4_DPAD_DIRECTIONS.DS4_BUTTON_DPAD_NORTH,
+                'DPAD_DOWN': vg.DS4_DPAD_DIRECTIONS.DS4_BUTTON_DPAD_SOUTH,
+                'DPAD_LEFT': vg.DS4_DPAD_DIRECTIONS.DS4_BUTTON_DPAD_WEST,
+                'DPAD_RIGHT': vg.DS4_DPAD_DIRECTIONS.DS4_BUTTON_DPAD_EAST,
+            }
+            return True
+        except: return False
+
+    def execute_frame(self, buttons):
+        if not self._ensure(): return (None,)
+        pressed = []; dpad_dirs = []
+        for btn in buttons:
+            u = btn.upper()
+            if u in self._btn_map:
+                self._gp.press_button(button=self._btn_map[u])
+                pressed.append(u)
+            elif u in self._dpad_map:
+                dpad_dirs.append(self._dpad_map[u])
+            elif u.startswith('LSTICK('):
+                inner = btn[btn.index('(')+1:btn.rindex(')')].split(',')
+                if len(inner) == 2:
+                    self._gp.left_joystick_float(float(inner[0].strip()), float(inner[1].strip()))
+            elif u.startswith('RSTICK('):
+                inner = btn[btn.index('(')+1:btn.rindex(')')].split(',')
+                if len(inner) == 2:
+                    self._gp.right_joystick_float(float(inner[0].strip()), float(inner[1].strip()))
+            elif u.startswith('LT('):
+                self._gp.left_trigger_float(float(btn[btn.index('(')+1:btn.rindex(')')].strip()))
+            elif u == 'LT': self._gp.left_trigger_float(1.0)
+            elif u.startswith('RT('):
+                self._gp.right_trigger_float(float(btn[btn.index('(')+1:btn.rindex(')')].strip()))
+            elif u == 'RT': self._gp.right_trigger_float(1.0)
+        if dpad_dirs:
+            self._gp.directional_pad(direction=dpad_dirs[0])
+        self._gp.update()
+        return (pressed,)
+
+    def release_frame(self, data):
+        if not self._gp or data is None: return
+        for btn in data:
+            if btn in self._btn_map:
+                self._gp.release_button(button=self._btn_map[btn])
+        self._gp.left_joystick_float(0.0, 0.0)
+        self._gp.right_joystick_float(0.0, 0.0)
+        self._gp.left_trigger_float(0.0)
+        self._gp.right_trigger_float(0.0)
+        self._gp.update()
+
+    def reset(self):
+        if self._gp:
+            self._gp.reset(); self._gp.update()
+
+    def cleanup(self):
+        if self._gp:
+            try: self._gp.reset(); self._gp.update()
+            except: pass
+            self._gp = None
+
+
+# ── Misto (mixed keyboard + virtual gamepad) ───────────────────
+
+class MistoBackend(InputBackend):
+    NAME = "misto"
+    DESCRIPTION = "Keyboard + virtual Xbox 360 (mixed)"
+    CAN_RECORD = False
+    CAN_EXECUTE = True
+
+    def __init__(self):
+        self._kb = None
+        self._ctrl = None
+
+    def is_available(self):
+        kb = KeyboardBackend()
+        ctrl = VGamepadBackend()
+        return kb.is_available() and ctrl.is_available()
+
+    def install_hint(self):
+        return "pip install pynput pyautogui vgamepad + ViGEmBus driver"
+
+    def _ensure(self):
+        if self._kb and self._ctrl: return True
+        self._kb = KeyboardBackend()
+        self._ctrl = VGamepadBackend()
+        return self._kb.is_available() and self._ctrl.is_available()
+
+    def execute_frame(self, buttons):
+        if not self._ensure(): return (None,)
+        kb_btns = [b for b in buttons if not is_controller_button(b)]
+        ctrl_btns = [b for b in buttons if is_controller_button(b)]
+        kb_data = self._kb.execute_frame(kb_btns) if kb_btns else (None,)
+        ctrl_data = self._ctrl.execute_frame(ctrl_btns) if ctrl_btns else (None,)
+        return (kb_data, ctrl_data)
+
+    def release_frame(self, data):
+        if not data: return
+        kb_data, ctrl_data = data
+        if self._kb: self._kb.release_frame(kb_data)
+        if self._ctrl: self._ctrl.release_frame(ctrl_data)
+
+    def reset(self):
+        if self._ctrl: self._ctrl.reset()
+
+    def cleanup(self):
+        if self._kb: self._kb.cleanup()
+        if self._ctrl: self._ctrl.cleanup()
+
+
+# ── Backend Registry ───────────────────────────────────────────
+
+BACKEND_REGISTRY = {
+    'keyboard': KeyboardBackend,
+    'xinput':   XInputBackend,
+    'vgamepad': VGamepadBackend,
+    'sdl':      SDLBackend,
+    'vigem':    ViGEmBackend,
+    'misto':    MistoBackend,
+}
+
+
+def get_backend(name):
+    name = name.lower().strip()
+    cls = BACKEND_REGISTRY.get(name)
+    if cls is None: return None
+    b = cls()
+    return b if b.is_available() else None
+
+
+def list_backends():
+    print(f"\n  {C.CY}{C.B}\u2550\u2550\u2550 Input Backends \u2550\u2550\u2550{C.RST}\n")
+    for name, cls in BACKEND_REGISTRY.items():
+        b = cls()
+        avail = b.is_available()
+        icon = f"{C.G}\u2713{C.RST}" if avail else f"{C.RD}\u2717{C.RST}"
+        rec = f"{C.G}record{C.RST}" if b.CAN_RECORD else f"{C.DIM}-----{C.RST}"
+        exe = f"{C.G}execute{C.RST}" if b.CAN_EXECUTE else f"{C.DIM}------{C.RST}"
+        print(f"  {icon} {C.W}{name:<10}{C.RST} {rec}  {exe}  {C.DIM}{b.DESCRIPTION}{C.RST}")
+        if not avail and b.install_hint():
+            print(f"      {C.DIM}Install: {b.install_hint()}{C.RST}")
+    print()
+    print(f"  {C.DIM}Usage: cTas record -d <device> ... / cTas exec FILE -d <device> ...{C.RST}")
+    print()
+
+
+# ════════════════════════════════════════════════════════════════
+#  CONTROLLER RECORDER (polling-based)
+# ════════════════════════════════════════════════════════════════
+
+def controller_record(data, backend, start=0, end=None, fps=60):
+    """Record controller inputs at fixed framerate."""
+    frame = start
+    fd = 1.0 / fps
+    stop = threading.Event()
+
+    try:
+        from pynput.keyboard import Listener as KBL, Key
+        def on_key(key):
+            if key == Key.esc: stop.set(); return False
+        kbl = KBL(on_press=on_key); kbl.daemon = True; kbl.start()
+        has_pynput = True
+    except: has_pynput = False
+
+    print(f"  {C.G}{C.B}Controller recording ({backend.NAME}){C.RST}")
+    print(f"  {C.DIM}Recording at {fps}fps | Press Esc to stop{C.RST}\n")
+
+    t0 = time.perf_counter()
+    prev_btns = set()
+
+    while not stop.is_set():
+        if end is not None and frame > end: break
+        fs = time.perf_counter()
+        state = backend.poll()
+        if state is None: time.sleep(0.1); continue
+
+        btn_list = []
+        for b in sorted(state['buttons']): btn_list.append(b)
+        for sname, (x, y) in state['sticks'].items():
+            btn_list.append(f"{sname}({x:.2f},{y:.2f})")
+        for tname, v in state['triggers'].items():
+            btn_list.append(f"{tname}({v:.2f})")
+
+        current_set = set(btn_list)
+        if btn_list and current_set != prev_btns:
+            data.frames[frame] = btn_list
+            data.total_frames = max(data.total_frames, frame + 1)
+            el = time.perf_counter() - t0
+            bs = ','.join(sorted(btn_list))
+            print(f"  [{el:7.3f}s] Frame {frame:6d}  {C.G}[{bs}]{C.RST}")
+        prev_btns = current_set
+        frame += 1
+
+        elapsed = time.perf_counter() - fs
+        if fd - elapsed > 0: time.sleep(fd - elapsed)
+
+    if has_pynput: kbl.stop()
+    data.total_frames = max(data.total_frames, frame + 1)
+    print(f"\n  {C.G}{C.B}\u2713 Recorded {len(data.frames)} inputs "
+          f"across {frame} frames ({frame / fps:.2f}s){C.RST}")
+
+
+# ════════════════════════════════════════════════════════════════
+#  INTERACTIVE KEYBOARD RECORDER
+# ════════════════════════════════════════════════════════════════
 
 def show_interactive_help():
-    """Print the interactive recorder mode help text."""
     print(f"\n  {C.Y}{C.B}INTERACTIVE MODE COMMANDS{C.RST}")
-    for command, description in [
+    for cmd, desc in [
         ("import F  ", "Import a macro .tas file"),
         ("undo / u  ", "Undo last change"),
         ("goto N    ", "Jump to frame N"),
-        ("del [N]   ", "Delete frame N (or current)"),
-        ("copy [N]  ", "Copy frame N to clipboard"),
-        ("paste     ", "Paste clipboard to current frame"),
-        ("skip [N]  ", "Skip N frames forward"),
-        ("list / ls ", "Show all recorded frames"),
+        ("del [N]   ", "Delete frame N"),
+        ("copy [N]  ", "Copy frame to clipboard"),
+        ("paste     ", "Paste clipboard"),
+        ("skip [N]  ", "Skip N frames"),
+        ("pass      ", "Keep existing data & advance"),
+        ("pos [c/r] ", "Capture mouse as MOUSEMOVE(x,y)"),
+        ("list / ls ", "Show recorded frames"),
         ("save      ", "Save to storage"),
-        ("info      ", "Show recording statistics"),
+        ("info      ", "Show statistics"),
         ("help / ?  ", "Show this help"),
         ("quit / q  ", "Exit and save"),
-    ]:
-        print(f"    {C.Y}{command:<11}{C.W}{description}{C.RST}")
+    ]: print(f"    {C.Y}{cmd:<11}{C.W}{desc}{C.RST}")
     print()
-    print(f"  {C.DIM}Enter button names: ENTER, DOWN, A, MOUSE1, F5, etc.{C.RST}")
-    print(f"  {C.DIM}Multiple buttons:   DOWN,ENTER  or  DOWN ENTER{C.RST}")
-    print(f"  {C.DIM}Macro reference:    @movement  (after importing){C.RST}")
-    print(f"  {C.DIM}Empty line:         Lag frame (no input){C.RST}")
-    print(f"  {C.DIM}Number only:        Jump to that frame{C.RST}")
-    print(f"  {C.DIM}Prefix \\\\:         Escape command name (\\\\save -> SAVE){C.RST}")
+    for hint in [
+        "Enter button names: ENTER, DOWN, A, MOUSE1, F5, etc.",
+        "Multiple buttons:   DOWN,ENTER  or  DOWN ENTER",
+        "Macro reference:    @movement  (after importing)",
+        "Mouse move:         MOUSEMOVE(500,300)",
+        "Move + click:       MOUSEMOVE(500,300),MOUSE1",
+        "pos:                Capture mouse as MOUSEMOVE(x,y)",
+        "pos click:          Capture mouse + left click",
+        "pass:               Keep existing data & advance",
+        "Empty line:         Skip (advance silently)",
+        "Number only:        Jump to that frame",
+        "Prefix \\\\:         Escape command name",
+    ]: print(f"  {C.DIM}{hint}{C.RST}")
     print()
+
+
+def show_list(data, current_frame=None, context=10):
+    if not data.frames: print(f"  {C.DIM}(no frames){C.RST}"); return
+    sf = sorted(data.frames)
+    if current_frame is not None:
+        visible = [n for n in sf if abs(n - current_frame) <= context]
+        if not visible: visible = sf[-context:]
+    else:
+        visible = sf[-30:]
+    if visible and visible[0] > sf[0]:
+        print(f"  {C.DIM}  ... ({len([n for n in sf if n < visible[0]])} earlier){C.RST}")
+    for n in visible:
+        bs = f"{C.G}{C.B}[{','.join(data.frames[n])}]{C.RST}"
+        m = f"{C.Y} \u25b6{C.RST}" if n == current_frame else "  "
+        print(f"  {m}{C.CY}Frame[{C.B}{n}{C.RST}{C.CY}]{C.RST} = {bs}")
+    if visible and visible[-1] < sf[-1]:
+        print(f"  {C.DIM}  ... ({len([n for n in sf if n > visible[-1]])} later){C.RST}")
+    print(f"\n  {C.DIM}Total: {len(data.frames)} | Last: Frame[{sf[-1]}]{C.RST}")
+
+
+def interactive_record(data, start=0, end=None):
+    frame = start; clipboard = []; history = []; user_saved = False
+    print(f"  {C.G}{C.B}Interactive mode{C.RST}")
+    print(f"  {C.DIM}Type 'help' or '?' for commands | 'quit' to exit{C.RST}\n")
+    while True:
+        if end is not None and frame > end: warn(f"Frame {end} reached."); break
+        cur = data.get_frame(frame)
+        cd = f" {C.DIM}[{','.join(cur)}]{C.RST}" if cur else ""
+        try: raw = input(f"  {C.CY}Frame[{C.B}{frame}{C.RST}{C.CY}]{C.RST}{cd} = ").strip()
+        except (EOFError, KeyboardInterrupt): print(); break
+        ft = raw.split()[0].lower() if raw else ""
+        esc = raw.startswith('\\')
+
+        if not esc and ft in ("q", "quit", "exit"): break
+        if not esc and ft in ("help", "h", "?"): show_interactive_help(); continue
+
+        if not esc and ft in ("import", "load"):
+            parts = raw.split(None, 1)
+            if len(parts) >= 2:
+                mf = parts[1].strip()
+                if not mf.endswith('.tas'): mf += '.tas'
+                mn = Path(mf).stem; mp = None
+                for d in [Path('.'), STORAGE_MACROS, STORAGE_TAS]:
+                    c = d / mf
+                    if c.exists(): mp = c; break
+                if mp:
+                    md = TasData.load(str(mp))
+                    if md.frames: data.macros[mn] = md.frames; data.imports.append(mf) if mf not in data.imports else None; print(f"  {C.G}\u2713 @{mn} imported ({len(md.frames)} frames){C.RST}")
+                    else: err(f"Empty: {mf}")
+                else: err(f"Not found: {mf}")
+            else: err("Usage: import FILENAME.tas")
+            continue
+
+        if not esc and ft in ("undo", "u"):
+            if history:
+                of, ob = history.pop()
+                if ob: data.frames[of] = ob
+                elif of in data.frames: del data.frames[of]
+                frame = of; print(f"  {C.Y}\u21a9 Frame[{of}]{C.RST}")
+            else: err("Nothing to undo.")
+            continue
+
+        if not esc and ft in ("list", "ls"): show_list(data, frame); continue
+        if not esc and ft == "info":
+            mc = len(data.macros); ms = f" | Macros: {mc}" if mc else ""
+            print(f"  {C.CY}Frames: {len(data.frames)} | Rerecords: {data.rerecords}{ms}{C.RST}")
+            if data.imports: print(f"  {C.DIM}Imports: {', '.join(data.imports)}{C.RST}")
+            continue
+
+        if not esc and ft == "save":
+            name = input(f"  {C.CY}Filename [output.tas]: {C.RST}").strip() or "output.tas"
+            if not name.endswith('.tas'): name += '.tas'
+            data.save_executable(name, to_storage=True) if data.macros or not data.has_macros() else data.save_simple(name, to_storage=True)
+            user_saved = True; continue
+
+        if not esc and ft == "goto":
+            parts = raw.split()
+            if len(parts) >= 2 and parts[1].isdigit(): frame = int(parts[1]); print(f"  {C.Y}\u2192 Frame[{frame}]{C.RST}")
+            else: err("Usage: goto N")
+            continue
+
+        if not esc and ft in ("del", "delete"):
+            parts = raw.split()
+            t = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else frame
+            if t in data.frames: history.append((t, data.frames[t][:])); del data.frames[t]; print(f"  {C.RD}\u2715 Frame[{t}]{C.RST}")
+            else: print(f"  {C.DIM}Empty{C.RST}")
+            continue
+
+        if not esc and ft in ("copy",):
+            parts = raw.split()
+            t = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else frame
+            clipboard = data.frames[t][:] if t in data.frames else []
+            print(f"  {C.Y}\U0001f4cb {','.join(clipboard) if clipboard else 'Empty'}{C.RST}")
+            continue
+
+        if not esc and ft in ("paste",):
+            if clipboard: history.append((frame, data.get_frame(frame)[:])); data.set_frame(frame, clipboard[:]); print(f"  {C.G}\U0001f4cb Pasted{C.RST}")
+            else: err("Clipboard empty.")
+            continue
+
+        if not esc and ft in ("skip",):
+            parts = raw.split()
+            a = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 1
+            frame += a; data.total_frames = max(data.total_frames, frame + 1)
+            print(f"  {C.Y}\u2192 +{a} \u2192 Frame[{frame}]{C.RST}")
+            continue
+
+        if not esc and ft in ("rename",):
+            parts = raw.split(None, 2)
+            if len(parts) >= 3 and parts[1].isdigit():
+                t = int(parts[1])
+                if t in data.frames: nb = [b.strip() for b in parts[2].replace(',',' ').split() if b.strip()]; data.frames[t] = nb; print(f"  {C.Y}\u270f {','.join(nb)}{C.RST}")
+                else: err("Frame doesn't exist.")
+            else: err("Usage: rename N BUTTON1,BUTTON2")
+            continue
+
+        if not esc and ft == "pos":
+            try:
+                import pyautogui as pga_loc; pga_loc.FAILSAFE = False
+                x, y = pga_loc.position()
+                bl = [f"MOUSEMOVE({int(x)},{int(y)})"]
+                parts = raw.split()
+                if len(parts) > 1 and parts[1].lower() in ("click","c","1","left"): bl.append("MOUSE1")
+                elif len(parts) > 1 and parts[1].lower() in ("right","r","2"): bl.append("MOUSE2")
+                history.append((frame, data.get_frame(frame)[:])); data.set_frame(frame, bl)
+                print(f"  {C.DIM}  \u2514\u2500 {C.M}{','.join(bl)}{C.RST}")
+                frame += 1; data.total_frames = max(data.total_frames, frame + 1)
+            except Exception as e: err(f"Mouse error: {e}")
+            continue
+
+        if not esc and ft == "pass":
+            if frame in data.frames: print(f"  {C.DIM}  \u2514\u2500 {C.G}{C.B}{','.join(data.frames[frame])}{C.RST} {C.DIM}(kept){C.RST}")
+            else: print(f"  {C.DIM}  \u2514\u2500 (empty){C.RST}")
+            frame += 1; data.total_frames = max(data.total_frames, frame + 1); continue
+
+        if raw.lstrip('-').isdigit(): frame = max(0, int(raw)); data.total_frames = max(data.total_frames, frame + 1); print(f"  {C.Y}\u2192 Frame[{frame}]{C.RST}"); continue
+        if not raw: frame += 1; data.total_frames = max(data.total_frames, frame + 1); continue
+
+        buttons = validate(raw)
+        if not buttons: print(f"  {C.DIM}(empty){C.RST}"); continue
+        for btn in buttons:
+            if btn.startswith('@') and not esc:
+                mn = btn[1:]
+                if mn not in data.macros: warn(f"@{mn} not imported. Use: import {mn}.tas")
+        history.append((frame, data.get_frame(frame)[:]))
+        data.set_frame(frame, buttons)
+        print(f"  {C.DIM}  \u2514\u2500 {C.G}{C.B}{','.join(buttons)}{C.RST}")
+        frame += 1; data.total_frames = max(data.total_frames, frame + 1)
+
+    data.total_frames = max(data.total_frames, frame + 1)
+    data._user_saved = user_saved
 
 
 def color_button(button):
-    """Colorize a button name by its type for timeline display.
-
-    Args:
-        button (str): Raw button name.
-
-    Returns:
-        str: ANSI-colored button string.
-
-    Color scheme:
-        - Cyan:     D-pad arrows (UP, DOWN, LEFT, RIGHT)
-        - Green:    Face buttons (A, B, X, Y)
-        - Magenta:  Bumpers, triggers, function keys (L, R, F1-F12)
-        - Yellow:   Mouse buttons, numbers
-        - Bright:   Confirm keys (ENTER, START, SPACE)
-        - Red:      Cancel keys (ESC, DELETE, BACKSPACE)
-        - Dim:      Modifiers (SHIFT, CTRL, ALT, TAB)
-        - White:    Everything else
-    """
-    upper = button.upper()
-    # D-pad / arrows
-    if upper in ('UP', 'DOWN', 'LEFT', 'RIGHT'):
-        return f"{C.CY}{button}{C.RST}"
-    # Face buttons
-    if upper in ('A', 'B', 'X', 'Y'):
-        return f"{C.G}{button}{C.RST}"
-    # Bumpers / triggers
-    if upper in ('L', 'R', 'LB', 'RB', 'LT', 'RT'):
+    u = button.upper()
+    if u.startswith('MOUSEMOVE('):
+        try:
+            inner = button[button.index('(')+1:button.rindex(')')]
+            p = inner.split(',')
+            if len(p)==2: return f"{C.M}\u25b6{p[0].strip()},{p[1].strip()}{C.RST}"
+        except: pass
         return f"{C.M}{button}{C.RST}"
-    # Mouse
-    if upper.startswith('MOUSE') or upper.startswith('MWHEEL'):
-        return f"{C.Y}{button}{C.RST}"
-    # Confirm actions
-    if upper in ('ENTER', 'START', 'SPACE'):
-        return f"{C.G}{C.B}{button}{C.RST}"
-    # Cancel / destructive
-    if upper in ('ESC', 'DELETE', 'BACKSPACE'):
-        return f"{C.RD}{button}{C.RST}"
-    # Function keys
-    if upper.startswith('F') and upper[1:].isdigit():
-        return f"{C.M}{button}{C.RST}"
-    # Modifiers
-    if upper in ('SHIFT', 'CTRL', 'ALT', 'TAB',
-                 'LSHIFT', 'RSHIFT', 'LCTRL', 'RCTRL',
-                 'LALT', 'RALT', 'CAPSLOCK'):
-        return f"{C.DIM}{button}{C.RST}"
-    # Numbers
-    if upper.isdigit():
-        return f"{C.Y}{button}{C.RST}"
-    # Default
+    if u in ('UP','DOWN','LEFT','RIGHT'): return f"{C.CY}{button}{C.RST}"
+    if u in CTRL_DIGITAL or u in CTRL_TRIGGERS: return f"{C.Y}{C.B}{button}{C.RST}"
+    if u.startswith(('LSTICK(','RSTICK(')): return f"{C.Y}{button}{C.RST}"
+    if u in ('A','B','X','Y'): return f"{C.G}{button}{C.RST}"
+    if u in ('L','R','LB','RB'): return f"{C.M}{button}{C.RST}"
+    if u.startswith('MOUSE') or u.startswith('MWHEEL'): return f"{C.Y}{button}{C.RST}"
+    if u in ('ENTER','START','SPACE'): return f"{C.G}{C.B}{button}{C.RST}"
+    if u in ('ESC','DELETE','BACKSPACE'): return f"{C.RD}{button}{C.RST}"
+    if u.startswith('F') and u[1:].isdigit(): return f"{C.M}{button}{C.RST}"
+    if u in ('SHIFT','CTRL','ALT','TAB','LSHIFT','RSHIFT','LCTRL','RCTRL','LALT','RALT','CAPSLOCK'): return f"{C.DIM}{button}{C.RST}"
+    if u.isdigit(): return f"{C.Y}{button}{C.RST}"
     return f"{C.W}{button}{C.RST}"
 
 
 # ════════════════════════════════════════════════════════════════
-#  INTERACTIVE RECORDER
-#  Used by both 'record' (new file) and 'edit' (existing file).
+#  EXECUTOR (unified — routes to backends)
 # ════════════════════════════════════════════════════════════════
 
-def interactive_record(data, start=0, end=None):
-    """Run the interactive frame-by-frame recorder.
+def run_executor(data, timer=3.0, mode="tap", sync=False, device="keyboard"):
+    if not data.frames: err("No frames to execute."); return
+    max_frame = max(data.frames)
+    mode_str = f"{mode}" + (" +sync" if sync else "")
 
-    Presents a prompt at each frame number.  The user can:
-    - Type button names (e.g., ``ENTER``, ``DOWN,A``).
-    - Type ``@name`` to insert a macro reference (requires prior ``import``).
-    - Use commands (``help``, ``undo``, ``goto``, ``save``, etc.).
-    - Press Enter on an empty line to record a lag frame.
-
-    Args:
-        data (TasData):   The recording to populate or modify.
-        start (int):      Starting frame number.
-        end (int or None): Ending frame number.  ``None`` means unlimited.
-    """
-    frame = start
-    clipboard = []
-    history = []  # [(frame_number, old_buttons_or_None), ...]
-
-    print(f"  {C.G}{C.B}Interactive mode{C.RST}")
-    print(f"  {C.DIM}Type 'help' or '?' for commands | "
-          f"'quit' or 'q' to exit{C.RST}\n")
-
-    while True:
-        if end is not None and frame > end:
-            warn(f"Frame {end} reached.")
-            break
-
-        current_buttons = data.get_frame(frame)
-        current_display = (
-            f" {C.DIM}[{','.join(current_buttons)}]{C.RST}"
-            if current_buttons else ""
-        )
-
-        try:
-            raw = input(
-                f"  {C.CY}Frame[{C.B}{frame}{C.RST}{C.CY}]{C.RST}"
-                f"{current_display} = "
-            ).strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-
-        first_token = raw.split()[0].lower() if raw else ""
-        is_escaped = raw.startswith('\\')
-
-        # ── quit ────────────────────────────────────────────────
-        if not is_escaped and first_token in ("q", "quit", "exit", "sair"):
-            break
-
-        # ── help ────────────────────────────────────────────────
-        if not is_escaped and first_token in ("help", "ajuda", "h", "?"):
-            show_interactive_help()
-            continue
-
-        # ── import: load a macro file ───────────────────────────
-        if not is_escaped and first_token in ("import", "load"):
-            parts = raw.split(None, 1)
-            if len(parts) >= 2:
-                macro_file = parts[1].strip()
-                if not macro_file.endswith('.tas'):
-                    macro_file += '.tas'
-                macro_name = Path(macro_file).stem
-
-                # Search for the file
-                search_dirs = [Path('.'), STORAGE_MACROS, STORAGE_TAS]
-                macro_path = None
-                for directory in search_dirs:
-                    candidate = directory / macro_file
-                    if candidate.exists():
-                        macro_path = candidate
-                        break
-
-                if macro_path:
-                    macro_data = TasData.load(str(macro_path))
-                    if macro_data.frames:
-                        data.macros[macro_name] = macro_data.frames
-                        if macro_file not in data.imports:
-                            data.imports.append(macro_file)
-                        print(
-                            f"  {C.G}\u2713 @{macro_name} imported "
-                            f"({len(macro_data.frames)} frames){C.RST}"
-                        )
-                    else:
-                        err(f"Macro is empty: {macro_file}")
-                else:
-                    err(f"Not found: {macro_file}")
-                    info(f"Searched in: cwd, {STORAGE_MACROS}, {STORAGE_TAS}")
-            else:
-                err("Usage: import FILENAME.tas")
-            continue
-
-        # ── undo ────────────────────────────────────────────────
-        if not is_escaped and first_token in ("undo", "voltar", "u"):
-            if history:
-                old_frame, old_buttons = history.pop()
-                if old_buttons:
-                    data.frames[old_frame] = old_buttons
-                elif old_frame in data.frames:
-                    del data.frames[old_frame]
-                frame = old_frame
-                print(f"  {C.Y}\u21a9 Frame[{old_frame}]{C.RST}")
-            else:
-                err("Nothing to undo.")
-            continue
-
-        # ── list ────────────────────────────────────────────────
-        if not is_escaped and first_token in ("list", "lista", "ls"):
-            show_list(data, frame)
-            continue
-
-        # ── info ────────────────────────────────────────────────
-        if not is_escaped and first_token == "info":
-            macro_count = len(data.macros)
-            macro_str = f" | Macros: {macro_count}" if macro_count else ""
-            print(f"  {C.CY}Frames: {len(data.frames)} | "
-                  f"Rerecords: {data.rerecords}{macro_str}{C.RST}")
-            if data.imports:
-                print(f"  {C.DIM}Imports: "
-                      f"{', '.join(data.imports)}{C.RST}")
-            continue
-
-        # ── save ────────────────────────────────────────────────
-        if not is_escaped and first_token == "save":
-            name = input(
-                f"  {C.CY}Filename [output.tas]: {C.RST}"
-            ).strip()
-            if not name:
-                name = "output.tas"
-            if not name.endswith('.tas'):
-                name += '.tas'
-            # Choose save format based on macro state
-            if data.has_macros() and not data.macros:
-                # @references exist but no macros were imported
-                warn("You have @references but no macros imported.")
-                warn("Use 'import FILENAME.tas' before using @name.")
-                data.save_simple(name, to_storage=True)
-            else:
-                data.save_executable(name, to_storage=True)
-            continue
-
-        # ── goto ────────────────────────────────────────────────
-        if not is_escaped and first_token == "goto":
-            parts = raw.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                frame = int(parts[1])
-                print(f"  {C.Y}\u2192 Frame[{frame}]{C.RST}")
-            else:
-                err("Usage: goto N")
-            continue
-
-        # ── delete ──────────────────────────────────────────────
-        if not is_escaped and first_token in ("del", "delete", "deletar"):
-            parts = raw.split()
-            target = (
-                int(parts[1]) if len(parts) >= 2 and parts[1].isdigit()
-                else frame
-            )
-            if target in data.frames:
-                history.append((target, data.frames[target][:]))
-                del data.frames[target]
-                print(f"  {C.RD}\u2715 Frame[{target}]{C.RST}")
-            else:
-                print(f"  {C.DIM}Empty{C.RST}")
-            continue
-
-        # ── copy ────────────────────────────────────────────────
-        if not is_escaped and first_token in ("copy", "copiar"):
-            parts = raw.split()
-            target = (
-                int(parts[1]) if len(parts) >= 2 and parts[1].isdigit()
-                else frame
-            )
-            if target in data.frames:
-                clipboard = data.frames[target][:]
-                print(f"  {C.Y}\U0001f4cb {','.join(clipboard)}{C.RST}")
-            else:
-                clipboard = []
-                print(f"  {C.Y}\U0001f4cb Empty{C.RST}")
-            continue
-
-        # ── paste ───────────────────────────────────────────────
-        if not is_escaped and first_token in ("paste", "colar"):
-            if clipboard:
-                history.append((frame, data.get_frame(frame)[:]))
-                data.set_frame(frame, clipboard[:])
-                print(f"  {C.G}\U0001f4cb Pasted{C.RST}")
-            else:
-                err("Clipboard is empty.")
-            continue
-
-        # ── skip ────────────────────────────────────────────────
-        if not is_escaped and first_token in ("skip", "pular"):
-            parts = raw.split()
-            amount = (
-                int(parts[1]) if len(parts) >= 2 and parts[1].isdigit()
-                else 1
-            )
-            frame += amount
-            data.total_frames = max(data.total_frames, frame + 1)
-            print(f"  {C.Y}\u2192 +{amount} \u2192 Frame[{frame}]{C.RST}")
-            continue
-
-        # ── rename ──────────────────────────────────────────────
-        if not is_escaped and first_token in ("rename", "renomear"):
-            parts = raw.split(None, 2)
-            if len(parts) >= 3 and parts[1].isdigit():
-                target = int(parts[1])
-                if target in data.frames:
-                    new_buttons = [
-                        b.strip()
-                        for b in parts[2].replace(',', ' ').split()
-                        if b.strip()
-                    ]
-                    data.frames[target] = new_buttons
-                    print(f"  {C.Y}\u270f {','.join(new_buttons)}{C.RST}")
-                else:
-                    err("Frame does not exist.")
-            else:
-                err("Usage: rename N BUTTON1,BUTTON2")
-            continue
-
-        # ── Pure number \u2192 jump to frame ────────────────────
-        if raw.lstrip('-').isdigit():
-            frame = max(0, int(raw))
-            data.total_frames = max(data.total_frames, frame + 1)
-            print(f"  {C.Y}\u2192 Frame[{frame}]{C.RST}")
-            continue
-
-        # ── Empty line \u2192 lag frame (no input) ──────────────
-        if not raw:
-            history.append((frame, data.get_frame(frame)[:]))
-            if frame in data.frames:
-                del data.frames[frame]
-            frame += 1
-            data.total_frames = max(data.total_frames, frame + 1)
-            continue
-
-        # ── Parse buttons (including @references) ───────────────
-        buttons = validate(raw)
-        if not buttons:
-            print(f"  {C.DIM}(empty){C.RST}")
-            continue
-
-        # Warn if @reference is used without importing the macro first
-        for btn in buttons:
-            if btn.startswith('@') and not is_escaped:
-                macro_name = btn[1:]
-                if macro_name not in data.macros:
-                    warn(f"@{macro_name} not imported yet. "
-                         f"Use: import {macro_name}.tas")
-
-        history.append((frame, data.get_frame(frame)[:]))
-        data.set_frame(frame, buttons)
-        print(f"  {C.DIM}  \u2514\u2500 {C.G}{C.B}{','.join(buttons)}{C.RST}")
-        frame += 1
-        data.total_frames = max(data.total_frames, frame + 1)
-
-    data.total_frames = max(data.total_frames, frame + 1)
-
-
-# ════════════════════════════════════════════════════════════════
-#  INLINE EXECUTOR
-#  Runs a .tas recording directly via pynput (not via the
-#  generated Python script).
-# ════════════════════════════════════════════════════════════════
-
-def run_executor(data, timer=3.0, mode="tap"):
-    """Execute a TAS recording by simulating keypresses via pynput.
-
-    Args:
-        data (TasData):  The recording with frames to execute.
-        timer (float):   Countdown in seconds before execution begins.
-            Use ``0`` to start immediately.
-        mode (str):      Execution mode:
-
-            - ``'tap'``:  Press and release each key per frame.
-            - ``'hold'``: Hold keys across frames; only changed keys
-              trigger press/release events.
-    """
-    if not data.frames:
-        err("No frames to execute.")
+    backend = get_backend(device)
+    if backend is None:
+        err(f"Backend '{device}' not available.")
+        hint = BACKEND_REGISTRY.get(device)
+        if hint: info(f"Install: {hint().install_hint()}")
+        info(f"Available: {', '.join(n for n,c in BACKEND_REGISTRY.items() if c().is_available())}")
         return
 
-    max_frame = max(data.frames)
     print(f"\n  {C.CY}{C.B}cTas executor{C.RST}")
-    print(f"  Frames: {len(data.frames)} | "
-          f"Duration: {max_frame / 60:.2f}s | Mode: {mode}")
+    print(f"  Frames: {len(data.frames)} | Duration: {max_frame/60:.2f}s | Mode: {mode_str}")
+    print(f"  Device: {C.G}{device}{C.RST} ({backend.DESCRIPTION})")
+    if sync: print(f"  Timing: {C.G}deterministic (perf_counter + spin-wait){C.RST}")
 
-    # Import or auto-install pynput
+    def _pw(t):
+        while True:
+            r = t - time.perf_counter()
+            if r <= 0: return
+            if r > 0.004: time.sleep(r - 0.002)
+
+    if timer > 0:
+        print(f"\n  {C.Y}Switch to the game window!{C.RST}\n")
+        t0 = time.perf_counter()
+        while True:
+            rem = max(0, timer - (time.perf_counter()-t0))
+            pct = 1 - (rem/timer) if timer > 0 else 1
+            fl = int(30*pct)
+            print(f'\r  {C.Y}{"█"*fl}{"░"*(30-fl)} {rem:5.1f}s{C.RST}', end='', flush=True)
+            if rem <= 0: break
+            time.sleep(0.05)
+        print(f'\n\n  {C.G}{C.B}\u25b6 Executing ({mode_str}) on {device}...{C.RST}\n')
+
+    fd = 1.0 / 60.0; total_inputs = 0
+    t_start = time.perf_counter(); drifts = []
+
+    def do_frame(cur):
+        nonlocal total_inputs
+        data = backend.execute_frame(cur)
+        total_inputs += len(cur)
+        return data
+
+    def rel_frame(data):
+        backend.release_frame(data)
+
+    if sync:
+        if mode == "hold":
+            prev_data = None; prev_set = set()
+            for fr in range(max_frame + 1):
+                _pw(t_start + fr * fd)
+                cur = data.frames.get(fr, [])
+                cur_set = set(cur)
+                if cur_set != prev_set:
+                    rel_frame(prev_data); prev_data = do_frame(cur); prev_set = cur_set
+                actual = time.perf_counter() - t_start
+                drift = (actual - fr * fd) * 1000; drifts.append(abs(drift))
+                if cur: print(f'  [{actual:7.3f}s] Frame {fr:6d}  {C.G}[{",".join(sorted(cur))}]{C.RST}  {C.DIM}{drift:+.2f}ms{C.RST}')
+            rel_frame(prev_data)
+        else:
+            for fr in range(max_frame + 1):
+                _pw(t_start + fr * fd)
+                cur = data.frames.get(fr, []); fd_data = do_frame(cur)
+                actual = time.perf_counter() - t_start
+                drift = (actual - fr * fd) * 1000; drifts.append(abs(drift))
+                if cur: print(f'  [{actual:7.3f}s] Frame {fr:6d}  {C.G}[{",".join(sorted(cur))}]{C.RST}  {C.DIM}{drift:+.2f}ms{C.RST}')
+                rel_frame(fd_data)
+    else:
+        if mode == "hold":
+            prev_data = None; prev_set = set()
+            for fr in range(max_frame + 1):
+                fs = time.perf_counter()
+                cur = data.frames.get(fr, [])
+                cur_set = set(cur)
+                if cur_set != prev_set:
+                    rel_frame(prev_data); prev_data = do_frame(cur); prev_set = cur_set
+                if cur:
+                    el = time.perf_counter() - t_start
+                    print(f'  {C.DIM}[{el:7.3f}s]{C.RST} Frame {fr:6d}  {C.G}[{",".join(sorted(cur))}]{C.RST}')
+                _pw(fs + fd)
+            rel_frame(prev_data)
+        else:
+            for fr in range(max_frame + 1):
+                fs = time.perf_counter()
+                cur = data.frames.get(fr, []); fd_data = do_frame(cur)
+                if cur:
+                    el = time.perf_counter() - t_start
+                    print(f'  {C.DIM}[{el:7.3f}s]{C.RST} Frame {fr:6d}  {C.G}[{",".join(sorted(cur))}]{C.RST}')
+                _pw(fs + fd); rel_frame(fd_data)
+
+    backend.reset()
+    tt = time.perf_counter() - t_start
+    print(f'\n  {C.G}{C.B}\u2713 Done!{C.RST} {total_inputs} inputs in {tt:.2f}s')
+    if drifts:
+        avg = sum(drifts)/len(drifts); mx = max(drifts); late = sum(1 for d in drifts if d > 1.0)
+        print(f'  {C.DIM}Timing: avg={avg:.3f}ms max={mx:.3f}ms late={late}{C.RST}')
+
+
+# ════════════════════════════════════════════════════════════════
+#  MOUSE RECORDER (recmouse)
+# ════════════════════════════════════════════════════════════════
+
+def cmd_recmouse(args):
     try:
-        from pynput.keyboard import Controller as _KB, Key
-        from pynput.mouse import Controller as _MB, Button
-        print(f"  Engine: {C.G}pynput{C.RST}")
+        from pynput.mouse import Listener as ML
+        from pynput.keyboard import Listener as KL, Key
     except ImportError:
         warn("Installing pynput...")
         try:
             flags = 0x08000000 if os.name == 'nt' else 0
-            subprocess.check_call(
-                [sys.executable, "-m", "pip", "install", "pynput", "-q"],
-                creationflags=flags,
-            )
-            from pynput.keyboard import Controller as _KB, Key
-            from pynput.mouse import Controller as _MB, Button
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "pynput", "-q"], creationflags=flags)
+            from pynput.mouse import Listener as ML
+            from pynput.keyboard import Listener as KL, Key
             ok("pynput installed")
-        except Exception as e:
-            err(f"{e}")
-            err("Run: pip install pynput")
-            return
+        except Exception as e: err(f"{e}"); return
 
-    # Build key lookup tables
-    KEY_MAP = {
-        'UP': Key.up, 'DOWN': Key.down,
-        'LEFT': Key.left, 'RIGHT': Key.right,
-        'ENTER': Key.enter, 'SPACE': Key.space, 'ESC': Key.esc,
-        'SHIFT': Key.shift, 'LSHIFT': Key.shift_l, 'RSHIFT': Key.shift_r,
-        'CTRL': Key.ctrl, 'LCTRL': Key.ctrl_l, 'RCTRL': Key.ctrl_r,
-        'ALT': Key.alt, 'LALT': Key.alt_l, 'RALT': Key.alt_r,
-        'TAB': Key.tab, 'BACKSPACE': Key.backspace, 'DELETE': Key.delete,
-        'INSERT': Key.insert, 'CAPSLOCK': Key.caps_lock,
-        'HOME': Key.home, 'END': Key.end,
-        'PAGEUP': Key.page_up, 'PAGEDOWN': Key.page_down,
-    }
-    for i in range(1, 13):
-        KEY_MAP[f'F{i}'] = getattr(Key, f'f{i}')
-    MOUSE_MAP = {
-        'MOUSE1': Button.left,
-        'MOUSE2': Button.right,
-        'MOUSE3': Button.middle,
-    }
+    state = {'x':0,'y':0,'done':False,'snap':[],'fc':0,'ctrl':False,'alt':False}
 
-    def resolve_button(btn):
-        """Resolve a button name to a ``(type, key)`` tuple.
-
-        Types: ``'k'`` (keyboard), ``'m'`` (mouse), ``'scroll'``.
-        """
-        upper = btn.upper()
-        if upper == 'MWHEELUP':
-            return ('scroll', 1)
-        if upper == 'MWHEELDOWN':
-            return ('scroll', -1)
-        if upper in MOUSE_MAP:
-            return ('m', MOUSE_MAP[upper])
-        if upper in KEY_MAP:
-            return ('k', KEY_MAP[upper])
-        return ('k', btn)  # Literal character
-
-    def press(key_tuple):
-        """Press a resolved key/mouse button."""
+    def _isc(key):
         try:
-            if key_tuple[0] == 'k':
-                keyboard.press(key_tuple[1])
-            else:
-                mouse.press(key_tuple[1])
-        except Exception:
-            pass
-
-    def release(key_tuple):
-        """Release a resolved key/mouse button."""
+            ch = getattr(key,'char',None)
+            if ch and (ch.lower()=='c' or ord(ch)==3): return True
+        except: pass
         try:
-            if key_tuple[0] == 'k':
-                keyboard.release(key_tuple[1])
-            else:
-                mouse.release(key_tuple[1])
-        except Exception:
-            pass
+            vk = getattr(key,'vk',None)
+            if vk is not None and vk==67: return True
+        except: pass
+        return False
 
-    # Countdown timer
-    if timer > 0:
-        print(f"\n  {C.Y}Switch to the game window!{C.RST}\n")
-        timer_start = time.time()
-        while True:
-            remaining = max(0, timer - (time.time() - timer_start))
-            progress = 1 - (remaining / timer) if timer > 0 else 1
-            filled = int(30 * progress)
-            bar = '\u2588' * filled + '\u2591' * (30 - filled)
-            print(f'\r  {C.Y}{bar} {remaining:5.1f}s{C.RST}',
-                  end='', flush=True)
-            if remaining <= 0:
-                break
-            time.sleep(0.05)
-        print(f'\n\n  {C.G}{C.B}\u25b6 Executing ({mode})...{C.RST}\n')
+    def on_move(x, y):
+        state['x']=x; state['y']=y
+        if state['done']: return
+        c = len(state['snap'])
+        cs = f" | Captures: {C.G}{c}{C.RST}{C.DIM}" if c else ""
+        sys.stdout.write(f'\r  {C.CY}\u25cf Position: ({x:5d}, {y:5d}){C.RST}  {C.DIM}Ctrl+Alt+C = capture | Esc = finish{cs}     {C.RST}')
+        sys.stdout.flush()
 
-    keyboard = _KB()
-    mouse = _MB()
-    total_inputs = 0
-    execution_start = time.time()
+    def on_press(key):
+        if key == Key.esc: state['done']=True; return False
+        if key in (Key.ctrl_l,Key.ctrl_r,Key.ctrl): state['ctrl']=True
+        if key in (Key.alt_l,Key.alt_r,Key.alt): state['alt']=True
+        if state['ctrl'] and state['alt'] and _isc(key):
+            x,y=state['x'],state['y']; fn=state['fc']
+            state['snap'].append((fn,x,y)); state['fc']+=10
+            print(f'\n  {C.G}\u2713 Capture #{len(state["snap"])}: Frame {fn} \u2192 MOUSEMOVE({x},{y}){C.RST}')
 
-    if mode == "hold":
-        # ── HOLD MODE ───────────────────────────────────────────
-        # Keys stay pressed across frames.  Only changed keys
-        # trigger press/release events.
-        pressed = set()
-        for frame_num in range(max_frame + 1):
-            frame_start = time.time()
-            current = data.frames.get(frame_num, [])
-            needed = set()
-            scrolls = []
-            for btn in current:
-                resolved = resolve_button(btn)
-                if resolved[0] == 'scroll':
-                    scrolls.append(resolved[1])
-                else:
-                    needed.add(resolved)
-            # Release keys no longer needed
-            for key in (pressed - needed):
-                release(key)
-            # Press newly needed keys
-            for key in (needed - pressed):
-                press(key)
-            # Perform scroll events
-            for scroll_amount in scrolls:
-                try:
-                    mouse.scroll(0, scroll_amount)
-                except Exception:
-                    pass
-            pressed = needed
-            if current:
-                elapsed = time.time() - execution_start
-                total_inputs += len(current)
-                btn_str = ','.join(sorted(current))
-                print(f'  {C.DIM}[{elapsed:7.3f}s]{C.RST} '
-                      f'Frame {frame_num:6d}  {C.G}[{btn_str}]{C.RST}')
-            # Wait until next frame (1/60 second)
-            dt = 1.0 / 60.0 - (time.time() - frame_start)
-            if dt > 0:
-                time.sleep(dt)
-        # Release all remaining held keys
-        for key in pressed:
-            release(key)
+    def on_release(key):
+        if key in (Key.ctrl_l,Key.ctrl_r,Key.ctrl): state['ctrl']=False
+        if key in (Key.alt_l,Key.alt_r,Key.alt): state['alt']=False
 
-    else:
-        # ── TAP MODE ────────────────────────────────────────────
-        # Each frame: press keys, wait, release keys independently.
-        for frame_num in range(max_frame + 1):
-            frame_start = time.time()
-            current = data.frames.get(frame_num, [])
-            keys = []
-            scrolls = []
-            for btn in current:
-                resolved = resolve_button(btn)
-                if resolved[0] == 'scroll':
-                    scrolls.append(resolved[1])
-                else:
-                    keys.append(resolved)
-            # Press all keys
-            for key in keys:
-                press(key)
-            # Scroll
-            for scroll_amount in scrolls:
-                try:
-                    mouse.scroll(0, scroll_amount)
-                except Exception:
-                    pass
-            if current:
-                elapsed = time.time() - execution_start
-                total_inputs += len(current)
-                btn_str = ','.join(sorted(current))
-                print(f'  {C.DIM}[{elapsed:7.3f}s]{C.RST} '
-                      f'Frame {frame_num:6d}  {C.G}[{btn_str}]{C.RST}')
-            # Wait until next frame
-            dt = 1.0 / 60.0 - (time.time() - frame_start)
-            if dt > 0:
-                time.sleep(dt)
-            # Release all keys
-            for key in keys:
-                release(key)
+    print(f"\n  {C.CY}{C.B}\u2550\u2550\u2550 cTas recmouse \u2550\u2550\u2550{C.RST}")
+    print(f"  {C.DIM}Ctrl+Alt+C = capture | Esc = finish.{C.RST}\n")
 
-    total_time = time.time() - execution_start
-    print(f'\n  {C.G}{C.B}\u2713 Done!{C.RST} '
-          f'{total_inputs} inputs in {total_time:.2f}s')
+    ml = ML(on_move=on_move); ml.daemon=True; ml.start()
+    try:
+        kl = KL(on_press=on_press,on_release=on_release); kl.start(); kl.join()
+    except Exception as e:
+        warn(f"Listener error: {e}")
+        try:
+            from pynput.mouse import Controller as MC; mc=MC(); state['snap'].append((0,int(mc.position[0]),int(mc.position[1])))
+        except: err("Could not get position.")
+    ml.stop()
+
+    snaps = state['snap']
+    if not snaps: warn("No captures."); return
+
+    print(f"\n\n  {C.G}{C.B}\u2550\u2550\u2550 Results: {len(snaps)} capture(s) \u2550\u2550\u2550{C.RST}\n")
+    for i,(f,x,y) in enumerate(snaps,1): print(f"  {C.W}#{i}  Frame {f:4d}: MOUSEMOVE({C.CY}{x}{C.W},{C.CY}{y}{C.W}){C.RST}")
+    print(f"\n  {C.DIM}Frame data:{C.RST}")
+    for f,x,y in snaps: print(f"    {C.G}{f}:MOUSEMOVE({x},{y}){C.RST}")
+    print()
+    try:
+        ans = input(f"  {C.CY}Save as .tas? [y/N]: {C.RST}").strip().lower()
+        if ans == 'y':
+            name = input(f"  {C.CY}Filename [recmouse.tas]: {C.RST}").strip() or "recmouse.tas"
+            if not name.endswith('.tas'): name += '.tas'
+            d = TasData(); d.input_method = "recmouse"
+            for f,x,y in snaps: d.frames[f] = [f"MOUSEMOVE({x},{y})"]
+            d.total_frames = max(f for f,_,_ in snaps) + 1
+            d.save_simple(name, to_storage=True)
+            print(f"\n  {C.DIM}Execute: cTas exec {name} 3{C.RST}")
+    except (EOFError, KeyboardInterrupt): print()
 
 
 # ════════════════════════════════════════════════════════════════
-#  CLI COMMAND HANDLERS
+#  STATS / REPLAY ANALYTICS
+# ════════════════════════════════════════════════════════════════
+
+def cmd_stats(args):
+    path = resolve_tas_path(args.tas_file)
+    if path is None: err(f"Not found: {args.tas_file}"); return
+    data = TasData.load(path)
+    df = data.resolve_macros() if data.has_macros() else data.frames
+    if not df: err("No frames."); return
+    sf = sorted(df.keys()); bn = os.path.basename(path)
+    total_frames = len(df); total_inputs = sum(len(b) for b in df.values())
+    first_f = sf[0]; last_f = sf[-1]; span = last_f - first_f + 1; dur = span / 60.0
+    aps = total_inputs / dur if dur > 0 else 0
+    btn_count = {}
+    for n in sf:
+        for b in df[n]: btn_count[b] = btn_count.get(b, 0) + 1
+    btn_sorted = sorted(btn_count.items(), key=lambda x: x[1], reverse=True)
+
+    # Hold duration
+    hold_runs = {}
+    for btn_name in btn_count:
+        if btn_name.upper().startswith('MOUSEMOVE('): continue
+        runs = []; in_run = False; rs = 0; rl = 0
+        for n in range(first_f, last_f + 1):
+            if btn_name in df.get(n, []):
+                if not in_run: rs = n; rl = 1; in_run = True
+                else: rl += 1
+            else:
+                if in_run: runs.append((rs, rl)); in_run = False
+        if in_run: runs.append((rs, rl))
+        if runs: hold_runs[btn_name] = runs
+
+    # Heatmap buckets
+    bucket_size = 60
+    num_b = max(1, (span + bucket_size - 1) // bucket_size)
+    buckets = [0] * num_b
+    for n in sf:
+        idx = (n - first_f) // bucket_size
+        if 0 <= idx < num_b: buckets[idx] += len(df[n])
+    multi_frames = [(n, df[n]) for n in sf if len(df[n]) >= 2]
+
+    print()
+    print(f"  {C.CY}{C.B}\u2550\u2550\u2550 Stats: {bn} \u2550\u2550\u2550{C.RST}\n")
+    print(f"  {C.B}OVERVIEW{C.RST}")
+    print(f"  {C.DIM}{'File:':<18}{C.W}{path}{C.RST}")
+    print(f"  {C.DIM}{'Method:':<18}{C.W}{data.input_method}{C.RST}")
+    print(f"  {C.DIM}{'Duration:':<18}{C.W}{dur:.2f}s ({span} frames @ 60fps){C.RST}")
+    print(f"  {C.DIM}{'Range:':<18}{C.W}Frame {first_f} \u2192 {last_f}{C.RST}\n")
+    print(f"  {C.B}INPUT METRICS{C.RST}")
+    print(f"  {C.DIM}{'Total frames:':<18}{C.G}{total_frames}{C.RST}")
+    print(f"  {C.DIM}{'Total inputs:':<18}{C.G}{total_inputs}{C.RST}")
+    print(f"  {C.DIM}{'Inputs/frame:':<18}{C.W}{total_inputs/total_frames:.2f}{C.RST}")
+    print(f"  {C.DIM}{'Actions/sec:':<18}{C.W}{aps:.2f}{C.RST}")
+    print(f"  {C.DIM}{'Empty frames:':<18}{C.W}{span - total_frames}{C.RST}")
+    print(f"  {C.DIM}{'Density:':<18}{C.W}{total_frames/span*100:.1f}%{C.RST}")
+    if multi_frames: print(f"  {C.DIM}{'Combo frames:':<18}{C.W}{len(multi_frames)} ({len(multi_frames)/total_frames*100:.1f}%){C.RST}")
+    print()
+
+    print(f"  {C.B}BUTTON FREQUENCY{C.RST}")
+    mc = btn_sorted[0][1] if btn_sorted else 1
+    for bn2, cnt in btn_sorted:
+        bar = '\u2588' * max(1, int(cnt/mc*25))
+        pct = cnt/total_inputs*100
+        print(f"  {color_button(bn2):<30} {C.W}{cnt:>4}{C.RST} {C.DIM}({pct:4.1f}%){C.RST} {C.G}{bar}{C.RST}")
+    print()
+
+    if hold_runs:
+        print(f"  {C.B}HOLD DURATION{C.RST}")
+        hi = []
+        for bn2, runs in hold_runs.items():
+            ls = [r[1] for r in runs]
+            hi.append((bn2, len(runs), sum(ls), sum(ls)/len(ls), max(ls)))
+        hi.sort(key=lambda x: x[4], reverse=True)
+        for bn2, rc, th, ah, mh in hi:
+            if mh < 2: continue
+            print(f"  {color_button(bn2):<30} {C.DIM}runs={rc} avg={ah:.1f}f ({ah/60*1000:.0f}ms) max={mh}f ({mh/60*1000:.0f}ms){C.RST}")
+        print()
+
+    if multi_frames:
+        print(f"  {C.B}COMBOS{C.RST}")
+        cc = {}
+        for n, btns in multi_frames: k = '+'.join(sorted(btns)); cc[k] = cc.get(k, 0) + 1
+        for combo, cnt in sorted(cc.items(), key=lambda x: x[1], reverse=True)[:10]:
+            dp = ' + '.join(color_button(b) for b in combo.split('+'))
+            print(f"  {dp:<50} {C.W}{cnt}x{C.RST}")
+        print()
+
+    print(f"  {C.B}HEATMAP (per second){C.RST}\n")
+    mb = max(buckets) if buckets and max(buckets) > 0 else 1
+    max_rows = 8
+    print(f"  {C.DIM}  \u2502{'\u2500' * min(num_b, 60)}{C.RST}")
+    for row in range(max_rows, 0, -1):
+        thr = row / max_rows; line = "  "
+        for i in range(min(num_b, 60)):
+            r = buckets[i] / mb
+            if r >= thr:
+                if thr > 0.75: line += f"{C.RD}\u2588{C.RST}"
+                elif thr > 0.5: line += f"{C.Y}\u2588{C.RST}"
+                elif thr > 0.25: line += f"{C.G}\u2588{C.RST}"
+                else: line += f"{C.CY}\u2588{C.RST}"
+            else: line += " "
+        vl = f"{mb}" if row == max_rows else f"{mb//2}" if row == max_rows//2 else "1" if row == 1 else ""
+        print(f"{line} {C.DIM}{vl}{C.RST}")
+    xl = "  "; xt = "  "
+    for i in range(0, min(num_b, 60), max(1, min(num_b, 60)//10)):
+        xl += f"{i}"; xt += '\u2534'
+        g = max(1, min(num_b, 60)//10) - len(str(i))
+        if g > 0 and i+1 < min(num_b, 60): xl += ' '*g; xt += '\u2500'*g
+    print(f"  {C.DIM}{xt}{C.RST}\n  {C.DIM}{xl} (seconds){C.RST}")
+
+    # Heatmap line
+    hl = "  "
+    for i in range(num_b):
+        r = buckets[i] / mb
+        if buckets[i]==0: hl += f"{C.DIM}\u00b7{C.RST}"
+        elif r<0.25: hl += f"{C.CY}\u2591{C.RST}"
+        elif r<0.5: hl += f"{C.G}\u2592{C.RST}"
+        elif r<0.75: hl += f"{C.Y}\u2593{C.RST}"
+        else: hl += f"{C.RD}\u2588{C.RST}"
+    print(hl)
+
+    if num_b <= 20:
+        print()
+        for i in range(num_b):
+            bl = max(0, int(buckets[i]/mb*20))
+            print(f"  {C.DIM}{i:>3}-{i+1:<3}s {C.W}{buckets[i]:>3} inputs {C.G}{'█'*bl}{C.RST}")
+    print()
+
+    # Mouse movement
+    mf = [n for n in sf if any(b.upper().startswith('MOUSEMOVE(') for b in df[n])]
+    if mf:
+        print(f"  {C.B}MOUSE MOVEMENT{C.RST}")
+        pos = []
+        for n in mf:
+            for b in df[n]:
+                if b.upper().startswith('MOUSEMOVE('):
+                    try:
+                        inner = b[b.index('(')+1:b.rindex(')')].split(',')
+                        if len(inner)==2: pos.append((n, int(inner[0].strip()), int(inner[1].strip())))
+                    except: pass
+        if len(pos) >= 2:
+            td = sum(((pos[i][1]-pos[i-1][1])**2 + (pos[i][2]-pos[i-1][2])**2)**0.5 for i in range(1,len(pos)))
+            ms = max((((pos[i][1]-pos[i-1][1])**2 + (pos[i][2]-pos[i-1][2])**2)**0.5) / ((pos[i][0]-pos[i-1][0])/60) if pos[i][0]>pos[i-1][0] else 0 for i in range(1,len(pos)))
+            print(f"  {C.DIM}{'Events:':<18}{C.W}{len(pos)}{C.RST}")
+            print(f"  {C.DIM}{'Distance:':<18}{C.W}{td:.0f} px{C.RST}")
+            print(f"  {C.DIM}{'Avg speed:':<18}{C.W}{td/dur:.0f} px/s{C.RST}")
+            print(f"  {C.DIM}{'Max speed:':<18}{C.W}{ms:.0f} px/s{C.RST}")
+            print(f"  {C.DIM}{'Start:':<18}{C.W}({pos[0][1]}, {pos[0][2]}){C.RST}")
+            print(f"  {C.DIM}{'End:':<18}{C.W}({pos[-1][1]}, {pos[-1][2]}){C.RST}")
+
+            if getattr(args, 'heatmap', False) and len(pos) >= 2:
+                xs = [p[1] for p in pos]; ys = [p[2] for p in pos]
+                mnx,mxx,mny,mxy = min(xs),max(xs),min(ys),max(ys)
+                rx,ry = max(mxx-mnx,1), max(mxy-mny,1)
+                gw,gh = min(40,max(10,rx//20)), min(15,max(5,ry//20))
+                grid = [[0]*gw for _ in range(gh)]
+                for _,px,py in pos:
+                    gx = max(0,min(gw-1,int((px-mnx)/rx*(gw-1))))
+                    gy = max(0,min(gh-1,int((py-mny)/ry*(gh-1))))
+                    grid[gy][gx] += 1
+                mc2 = max(max(r) for r in grid) or 1
+                print(f"\n  {C.DIM}Mouse position heatmap:{C.RST}\n")
+                for row in grid:
+                    line = "  "
+                    for v in row:
+                        r = v / mc2
+                        if v==0: line += f"{C.DIM}\u00b7{C.RST}"
+                        elif r<0.25: line += f"{C.CY}\u2591{C.RST}"
+                        elif r<0.5: line += f"{C.G}\u2592{C.RST}"
+                        elif r<0.75: line += f"{C.Y}\u2593{C.RST}"
+                        else: line += f"{C.RD}\u2588{C.RST}"
+                    print(line)
+                print(f"  {C.DIM}({mnx},{mny}) \u2192 ({mxx},{mxy}){C.RST}")
+        print()
+
+
+# ════════════════════════════════════════════════════════════════
+#  TIMELINE
+# ════════════════════════════════════════════════════════════════
+
+def cmd_timeline(args):
+    path = resolve_tas_path(args.tas_file)
+    if path is None: err(f"Not found: {args.tas_file}"); return
+    data = TasData.load(path)
+    if data.imports: print(f"\n  {C.DIM}Imports: {', '.join(data.imports)}{C.RST}")
+    df = data.resolve_macros() if data.has_macros() else data.frames
+    if not df: err("No frames."); return
+    sf = sorted(df.keys())
+    frm = args.tl_from if args.tl_from is not None else sf[0]
+    to = args.tl_to if args.tl_to is not None else sf[-1]
+    visible = [n for n in sf if frm <= n <= to]
+    if not visible: warn(f"No frames in {frm}-{to}"); return
+    mf = max(visible); fw = max(4, len(str(mf)))
+    bn = os.path.pathname(path) if hasattr(args, 'pathname') else os.path.basename(path)
+    print()
+    print(f"  {C.CY}{C.B}\u2550\u2550\u2550 Timeline: {bn} \u2550\u2550\u2550{C.RST}")
+    mi = f" | Macros: {len(data.macros)}" if data.macros else ""
+    print(f"  {C.DIM}Range: {frm}-{to} | With input: {len(visible)} | Total: {len(sf)}{mi}{C.RST}\n")
+    dv = "\u2500" * (fw + 2)
+    print(f"  {C.DIM}{dv}\u253c{'\u2500' * 40}{C.RST}")
+    lp = frm - 1
+    for n in visible:
+        gap = n - lp - 1
+        if gap > 0 and args.gaps:
+            d = " " * fw
+            print(f"  {C.DIM}{d} \u2502  ({gap} empty){C.RST}" if gap > 1 else f"  {C.DIM}{d} \u2502{C.RST}")
+        lp = n; fs2 = str(n).zfill(fw)
+        btns = df[n]
+        if btns:
+            if args.compact: print(f"  {C.W}{fs2}{C.RST} {C.DIM}\u2502{C.RST} {C.G}{C.B}{' '.join(btns)}{C.RST}")
+            else: print(f"  {C.W}{fs2}{C.RST} {C.DIM}\u2502{C.RST} {' '.join(color_button(b) for b in btns)}")
+        else: print(f"  {C.DIM}{fs2} \u2502{C.RST}")
+    print(f"  {C.DIM}{dv}\u253c{'\u2500' * 40}{C.RST}")
+    bc = {}
+    for n in visible:
+        for b in df[n]: bc[b] = bc.get(b, 0) + 1
+    if bc:
+        top = sorted(bc.items(), key=lambda x: x[1], reverse=True)[:5]
+        print(f"\n  {C.DIM}Top: {', '.join(f'{b}({c})' for b, c in top)}{C.RST}")
+    if len(visible) > 1:
+        sp = visible[-1] - visible[0] + 1
+        print(f"  {C.DIM}Density: {len(visible)/sp*100:.1f}% ({len(visible)} in {sp} frames){C.RST}")
+    if visible:
+        print(f"  {C.DIM}Duration: {(visible[-1]-visible[0]+1)/60:.2f}s @ 60fps ({visible[0]}-{visible[-1]}){C.RST}")
+    print()
+
+
+# ════════════════════════════════════════════════════════════════
+#  CLI HANDLERS
 # ════════════════════════════════════════════════════════════════
 
 def cmd_record(args):
-    """Handler for ``cTas record``.
-
-    If inline frame strings are provided, creates the .tas
-    non-interactively.  Otherwise, enters the interactive recorder.
-
-    Saves to storage by default.
-    """
-    mode = args.mode
-    save = args.save
+    device = getattr(args, 'device', 'keyboard') or 'keyboard'
+    mode = args.mode; save = args.save
     output = args.output or "output.tas"
-    if not output.endswith('.tas'):
-        output += '.tas'
+    if not output.endswith('.tas'): output += '.tas'
 
-    if args.frames:
-        # Inline mode: frames provided as arguments
-        data = parse_inline_frames(args.frames)
-        data.input_method = mode
-        if not data.frames:
-            err("No valid frames provided.")
+    # Controller recording mode
+    if device != 'keyboard':
+        backend = get_backend(device)
+        if backend is None:
+            err(f"Backend '{device}' not available.")
+            hint = BACKEND_REGISTRY.get(device)
+            if hint: info(f"Install: {hint().install_hint()}")
             return
-        print(f"\n  {C.CY}{C.B}cTas record{C.RST} (inline)")
-        info(f"Mode: {mode} | Frames: {len(data.frames)}\n")
-        if save in ('executable', 'exec', 'e'):
-            data.save_executable(output, to_storage=True)
-        else:
-            data.save_simple(output, to_storage=True)
-    else:
-        # Interactive mode
-        data = TasData()
-        data.input_method = mode
-        print(f"\n  {C.CY}{C.B}cTas record{C.RST} (interactive)")
-        info(f"Mode: {mode} | Output: {output}\n")
-        interactive_record(data)
+        if not backend.CAN_RECORD:
+            err(f"'{device}' cannot record (execute-only backend).")
+            info(f"Recording backends: keyboard, xinput, sdl")
+            return
+        data = TasData(); data.input_method = device
+        print(f"\n  {C.CY}{C.B}cTas record{C.RST} ({device})")
+        info(f"Device: {device} | Output: {output}\n")
+        controller_record(data, backend)
         if data.frames:
             print()
-            if save in ('executable', 'exec', 'e'):
-                data.save_executable(output, to_storage=True)
-            else:
-                data.save_simple(output, to_storage=True)
-        else:
-            warn("No frames recorded.")
+            data.save_executable(output, to_storage=True) if save in ('executable','exec','e') else data.save_simple(output, to_storage=True)
+        else: warn("No frames recorded.")
+        return
+
+    # Keyboard recording (existing)
+    if args.frames:
+        data = parse_inline_frames(args.frames); data.input_method = mode
+        if not data.frames: err("No valid frames."); return
+        print(f"\n  {C.CY}{C.B}cTas record{C.RST} (inline)"); info(f"Mode: {mode} | Frames: {len(data.frames)}\n")
+        data.save_executable(output, to_storage=True) if save in ('executable','exec','e') else data.save_simple(output, to_storage=True)
+    else:
+        data = TasData(); data.input_method = mode
+        print(f"\n  {C.CY}{C.B}cTas record{C.RST} (interactive)"); info(f"Mode: {mode} | Output: {output}\n")
+        interactive_record(data)
+        if data.frames:
+            if not data._user_saved:
+                print()
+                data.save_executable(output, to_storage=True) if save in ('executable','exec','e') else data.save_simple(output, to_storage=True)
+        else: warn("No frames recorded.")
 
 
 def cmd_edit(args):
-    """Handler for ``cTas edit``.
-
-    Opens an existing .tas file for interactive editing.
-    Searches CWD first, then ``~/.clienter-tas/tas/``.
-    """
     path = resolve_tas_path(args.tas_file)
-    if path is None:
-        err(f"Not found: {args.tas_file}")
-        info(f"Searched in CWD and {STORAGE_TAS}")
-        return
-
+    if path is None: err(f"Not found: {args.tas_file}"); return
     data = TasData.load(path)
-    frm = args.from_frame or 0
-    to = args.to_frame
-    save = args.save
+    frm = args.from_frame or 0; to = args.to_frame; save = args.save
     output = args.output or os.path.basename(path)
-
     print(f"\n  {C.CY}{C.B}cTas edit{C.RST}")
-    info(f"File: {path}")
-    info(f"Frames: {len(data.frames)} | "
-         f"Editing: {frm}{'-' + str(to) if to else '+'}\n")
-    show_list(data, frm)
-    print()
+    info(f"File: {path}"); info(f"Frames: {len(data.frames)} | Editing: {frm}{'-'+str(to) if to else '+'}\n")
+    show_list(data, frm); print()
     interactive_record(data, start=frm, end=to)
     if data.frames:
-        print()
-        if save in ('executable', 'exec', 'e'):
-            data.save_executable(output, to_storage=True)
-        else:
-            data.save_simple(output, to_storage=True)
-    else:
-        warn("No frames.")
+        if not data._user_saved:
+            print()
+            data.save_executable(output, to_storage=True) if save in ('executable','exec','e') else data.save_simple(output, to_storage=True)
+    else: warn("No frames.")
 
 
 def cmd_exec(args):
-    """Handler for ``cTas exec``.
-
-    Executes a .tas file with a countdown timer.
-    Macros are resolved automatically before execution.
-    """
     path = resolve_tas_path(args.tas_file)
     if path is None:
         err(f"Not found: {args.tas_file}")
-        info(f"Searched in CWD and {STORAGE_TAS}")
         if STORAGE_TAS.exists():
-            files = sorted(f.name for f in STORAGE_TAS.iterdir()
-                           if f.is_file())
-            if files:
-                info("Available in storage:")
-                for f in files:
-                    print(f"    {C.W}{f}{C.RST}")
+            fs = sorted(f.name for f in STORAGE_TAS.iterdir() if f.is_file())
+            if fs: info("Available:"); [print(f"    {C.W}{f}{C.RST}") for f in fs]
         return
-
     data = TasData.load(path)
-
-    # Resolve macros automatically
-    if data.has_macros():
-        resolved = data.resolve_macros()
-        info(f"Macros resolved: {len(data.macros)} import(s), "
-             f"{len(resolved)} total frames")
-        data.frames = resolved
-
+    if data.has_macros(): data.frames = data.resolve_macros()
     timer = args.timer if args.timer is not None else 3.0
     mode = args.exec_mode or "tap"
-    run_executor(data, timer, mode)
+    sync = getattr(args, 'sync', False)
+    device = getattr(args, 'device', 'keyboard') or 'keyboard'
+    run_executor(data, timer, mode, sync, device)
 
 
-def cmd_timeline(args):
-    """Handler for ``cTas timeline``.
-
-    Displays a visual, color-coded timeline of a .tas file.
-    Macros are resolved before display.
-    """
-    path = resolve_tas_path(args.tas_file)
-    if path is None:
-        err(f"Not found: {args.tas_file}")
-        info(f"Searched in CWD and {STORAGE_TAS}")
-        return
-
-    data = TasData.load(path)
-
-    # Show import info if macros are present
-    if data.imports:
-        print(f"\n  {C.DIM}Imports: "
-              f"{', '.join(data.imports)}{C.RST}")
-
-    # Resolve macros for display
-    display_frames = data.frames
-    if data.has_macros():
-        display_frames = data.resolve_macros()
-
-    if not display_frames:
-        err("No frames in this file.")
-        return
-
-    sorted_frames = sorted(display_frames.keys())
-    frm = args.tl_from if args.tl_from is not None else sorted_frames[0]
-    to = args.tl_to if args.tl_to is not None else sorted_frames[-1]
-    compact = args.compact
-    show_gaps = args.gaps
-
-    # Filter to range
-    visible = [n for n in sorted_frames if frm <= n <= to]
-
-    if not visible:
-        warn(f"No frames in range {frm}-{to}")
-        return
-
-    # Column width for frame numbers
-    max_frame = max(visible)
-    frame_width = max(4, len(str(max_frame)))
-
-    # Header
-    basename = os.path.basename(path)
-    print()
-    print(f"  {C.CY}{C.B}\u2550\u2550\u2550 Timeline: {basename} "
-          f"\u2550\u2550\u2550{C.RST}")
-    macro_info = ""
-    if data.macros:
-        macro_info = f" | Macros: {len(data.macros)}"
-    print(f"  {C.DIM}Range: {frm}-{to} | "
-          f"Frames with input: {len(visible)} | "
-          f"Total: {len(sorted_frames)}{macro_info}{C.RST}")
-    print()
-
-    # Divider
-    divider = "\u2500" * (frame_width + 2)
-    print(f"  {C.DIM}{divider}\u253c"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500{C.RST}")
-
-    # Timeline rows
-    last_printed = frm - 1
-    for n in visible:
-        buttons = display_frames[n]
-
-        # Gap indicator (empty frames between inputs)
-        gap = n - last_printed - 1
-        if gap > 0 and show_gaps:
-            dots = " " * frame_width
-            if gap == 1:
-                print(f"  {C.DIM}{dots} \u2502{C.RST}")
-            else:
-                print(f"  {C.DIM}{dots} \u2502  "
-                      f"({gap} empty frames){C.RST}")
-
-        last_printed = n
-        frame_str = str(n).zfill(frame_width)
-
-        if buttons:
-            if compact:
-                # Compact: single color
-                btn_display = " ".join(buttons)
-                print(f"  {C.W}{frame_str}{C.RST} {C.DIM}\u2502{C.RST} "
-                      f"{C.G}{C.B}{btn_display}{C.RST}")
-            else:
-                # Full: color by button type
-                colored = [color_button(b) for b in buttons]
-                print(f"  {C.W}{frame_str}{C.RST} {C.DIM}\u2502{C.RST} "
-                      f"{' '.join(colored)}")
-        else:
-            # Empty / lag frame
-            print(f"  {C.DIM}{frame_str} \u2502{C.RST}")
-
-    # Footer divider
-    print(f"  {C.DIM}{divider}\u253c"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500{C.RST}")
-
-    # Summary statistics
-    button_counts = {}
-    for n in visible:
-        for b in display_frames[n]:
-            button_counts[b] = button_counts.get(b, 0) + 1
-    if button_counts:
-        top = sorted(button_counts.items(),
-                     key=lambda x: x[1], reverse=True)[:5]
-        top_str = ", ".join(f"{b}({c})" for b, c in top)
-        print(f"\n  {C.DIM}Top buttons: {top_str}{C.RST}")
-
-    if len(visible) > 1:
-        span = visible[-1] - visible[0] + 1
-        density = len(visible) / span * 100
-        print(f"  {C.DIM}Density: {density:.1f}% "
-              f"({len(visible)} inputs in {span} frames){C.RST}")
-
-    if visible:
-        duration = (visible[-1] - visible[0] + 1) / 60.0
-        print(f"  {C.DIM}Duration: {duration:.2f}s "
-              f"@ 60fps (frames {visible[0]}-{visible[-1]}){C.RST}")
-    print()
+def cmd_backends(args):
+    list_backends()
 
 
 def cmd_delete(args):
-    """Handler for ``cTas delete``.
-
-    Deletes files from both CWD and storage.
-
-    Modes:
-        ``'tas'`` — delete only the ``.tas`` file.
-        ``'all'`` — delete ``.tas`` + ``.bat`` + ``.sh`` everywhere.
-    """
-    path = args.tas_file
-    mode = args.delete_mode or "tas"
-    deleted = []
-
-    # Delete from CWD
-    if os.path.exists(path):
-        os.remove(path)
-        deleted.append(path)
+    path = args.tas_file; mode = args.delete_mode or "tas"; deleted = []
+    if os.path.exists(path): os.remove(path); deleted.append(path)
     if not path.endswith('.tas'):
         p = path + '.tas'
-        if os.path.exists(p):
-            os.remove(p)
-            deleted.append(p)
-
-    # Delete from storage
-    storage_dirs = [("tas", STORAGE_TAS)]
-    if mode == "all":
-        storage_dirs += [("exe", STORAGE_EXE), ("sh", STORAGE_SH)]
-
-    for label, storage_dir in storage_dirs:
-        target = storage_dir / os.path.basename(path)
-        if target.exists():
-            os.remove(target)
-            deleted.append(str(target))
+        if os.path.exists(p): os.remove(p); deleted.append(p)
+    dirs = [("tas", STORAGE_TAS)]
+    if mode == "all": dirs += [("exe", STORAGE_EXE), ("sh", STORAGE_SH)]
+    for _, sd in dirs:
+        t = sd / os.path.basename(path)
+        if t.exists(): os.remove(t); deleted.append(str(t))
         if mode == "all":
             for ext in ('.bat', '.sh'):
-                secondary = storage_dir / (os.path.basename(path) + ext)
-                if secondary.exists():
-                    os.remove(secondary)
-                    deleted.append(str(secondary))
-
-    for d in deleted:
-        ok(f"Deleted: {d}")
-    if not deleted:
-        warn("No files found.")
+                s = sd / (os.path.basename(path) + ext)
+                if s.exists(): os.remove(s); deleted.append(str(s))
+    for d in deleted: ok(f"Deleted: {d}")
+    if not deleted: warn("Not found.")
 
 
 def cmd_convert(args):
-    """Handler for ``cTas convert``.
-
-    Converts between ``.tas`` and human-readable ``.txt`` formats.
-
-    Auto-detects direction from file extensions, or accepts
-    an explicit ``--mode tas2txt`` or ``--mode txt2tas``.
-    """
-    inp = args.input
-    out = args.output
-    mode = args.convert_mode or "auto"
-
-    if not os.path.exists(inp):
-        err(f"Not found: {inp}")
-        return
-
-    # Auto-detect direction
+    inp = args.input; out = args.output; mode = args.convert_mode or "auto"
+    if not os.path.exists(inp): err(f"Not found: {inp}"); return
     if mode == "auto":
-        inp_lower = inp.lower()
-        out_lower = out.lower()
-        if inp_lower.endswith('.tas') and (
-            out_lower.endswith('.txt') or out_lower.endswith('.log')
-        ):
-            mode = "tas2txt"
-        elif (
-            inp_lower.endswith('.txt') or inp_lower.endswith('.log')
-        ) and out_lower.endswith('.tas'):
-            mode = "txt2tas"
-        else:
-            err("Cannot detect direction. Use --mode tas2txt or txt2tas")
-            return
-
+        if inp.endswith('.tas') and (out.endswith('.txt') or out.endswith('.log')): mode = "tas2txt"
+        elif (inp.endswith('.txt') or inp.endswith('.log')) and out.endswith('.tas'): mode = "txt2tas"
+        else: err("Can't detect direction. Use --mode tas2txt or txt2tas"); return
     if mode == "tas2txt":
         data = TasData.load(inp)
         with open(out, 'w', encoding='utf-8') as f:
-            f.write(f"# cTas export v{VERSION}\n")
-            f.write(f"# input: {data.input_method}\n")
-            f.write(f"# frames: {len(data.frames)}\n#\n")
-            for imp in data.imports:
-                f.write(f"# import: {imp}\n")
-            if data.imports:
-                f.write("#\n")
-            for n in sorted(data.frames):
-                btn_str = ', '.join(data.frames[n])
-                f.write(f"Frame {n:6d}: {btn_str}\n")
-        ok(f"{inp} \u2192 {out} ({len(data.frames)} frames)")
-
+            f.write(f"# cTas export v{VERSION}\n# input: {data.input_method}\n# frames: {len(data.frames)}\n#\n")
+            for imp in data.imports: f.write(f"# import: {imp}\n")
+            if data.imports: f.write("#\n")
+            for n in sorted(data.frames): f.write(f"Frame {n:6d}: {', '.join(data.frames[n])}\n")
+        ok(f"{inp} -> {out} ({len(data.frames)} frames)")
     elif mode == "txt2tas":
-        data = TasData()
-        data.input_method = "converted"
-        count = 0
+        data = TasData(); data.input_method = "converted"; count = 0
         with open(inp, 'r', encoding='utf-8') as f:
             for line in f:
-                line = line.strip()
-                if not line or line.startswith('#'):
-                    continue
-                if ':' not in line:
-                    continue
-                # Try "Frame N:" format
-                if line.lower().startswith('frame'):
-                    try:
-                        parts = line.split(':', 1)
-                        n = int(parts[0].split()[-1])
-                        btns = validate(parts[1])
-                    except Exception:
-                        continue
+                l = line.strip()
+                if not l or l.startswith('#') or ':' not in l: continue
+                if l.lower().startswith('frame'):
+                    try: p = l.split(':', 1); n = int(p[0].split()[-1]); btns = validate(p[1])
+                    except: continue
                 else:
-                    # Try "N:" format
-                    parts = line.split(':', 1)
-                    try:
-                        n = int(parts[0].strip())
-                        btns = validate(parts[1])
-                    except Exception:
-                        continue
-                if btns:
-                    data.frames[n] = btns
-                    count += 1
+                    try: p = l.split(':', 1); n = int(p[0].strip()); btns = validate(p[1])
+                    except: continue
+                if btns: data.frames[n] = btns; count += 1
                 data.total_frames = max(data.total_frames, n + 1)
-        if count == 0:
-            warn("No frames found in .txt file.")
-            return
-        data.save_executable(out, to_storage=True)
-        ok(f"{inp} \u2192 {out} ({count} frames)")
+        if count == 0: warn("No frames found."); return
+        data.save_executable(out, to_storage=True); ok(f"{inp} -> {out} ({count} frames)")
 
-
-# ════════════════════════════════════════════════════════════════
-#  STORAGE COMMANDS: push / pull / commit / rollback
-# ════════════════════════════════════════════════════════════════
 
 def cmd_push(args):
-    """Handler for ``cTas push``.
-
-    COPY a file from CWD to the storage system.
-    The original file remains in CWD.
-
-    Flow: CWD ---push (copy)---> storage
-    """
-    filename = args.file
-    folder = args.folder
-
-    if not os.path.exists(filename):
-        # Try with common extensions
+    fn = args.file; folder = args.folder
+    if not os.path.exists(fn):
         for ext in ('', '.tas', '.bat', '.sh'):
-            if os.path.exists(filename + ext):
-                filename = filename + ext
-                break
-        else:
-            err(f"Not found in CWD: {args.file}")
-            return
-
-    dest_dir = get_storage_path(folder)
-    if dest_dir is None:
-        err(f"Invalid folder: {folder}")
-        info("Use: tas, exe, sh, or macros")
-        return
-
-    if not ensure_storage():
-        return
-    dest = dest_dir / os.path.basename(filename)
-
+            if os.path.exists(fn + ext): fn = fn + ext; break
+        else: err(f"Not found: {args.file}"); return
+    dd = get_storage_path(folder)
+    if dd is None: err(f"Invalid folder: {folder}"); info("Use: tas, exe, sh, macros"); return
+    if not ensure_storage(): return
+    dest = dd / os.path.basename(fn)
     if dest.exists():
-        print(f"  {C.Y}'{dest.name}' already exists in "
-              f"{dest_dir.name}/{C.RST}")
-        response = input("  Overwrite? [y/N]: ").strip().lower()
-        if response != 'y':
-            warn("Cancelled.")
-            return
-
-    shutil.copy2(str(filename), str(dest))
-    ok(f"Push: {os.path.basename(filename)} \u2192 {dest_dir}")
+        r = input(f"  {C.Y}'{dest.name}' exists in {dd.name}/{C.RST}\n  Overwrite? [y/N]: ").strip().lower()
+        if r != 'y': warn("Cancelled."); return
+    shutil.copy2(str(fn), str(dest)); ok(f"Push: {os.path.basename(fn)} -> {dd}")
 
 
 def cmd_pull(args):
-    """Handler for ``cTas pull``.
-
-    COPY a file from the storage system to CWD.
-    The original remains in storage.
-
-    Flow: CWD <--pull (copy)--- storage
-    """
-    filename = args.file
-    folder = args.folder
-
-    src_dir = get_storage_path(folder)
-    if src_dir is None:
-        err(f"Invalid folder: {folder}")
-        info("Use: tas, exe, sh, or macros")
-        return
-
-    ensure_storage()
-    src = src_dir / filename
-
+    fn = args.file; folder = args.folder
+    sd = get_storage_path(folder)
+    if sd is None: err(f"Invalid folder: {folder}"); return
+    ensure_storage(); src = sd / fn
     if not src.exists():
-        # Try partial match
-        candidates = [
-            f for f in src_dir.iterdir()
-            if f.is_file() and f.name.startswith(filename)
-        ]
-        if len(candidates) == 1:
-            src = candidates[0]
-        elif len(candidates) > 1:
-            err("Ambiguous name:")
-            for c in candidates:
-                info(f"  {c.name}")
-            return
-        else:
-            err(f"Not found in {src_dir.name}/: {filename}")
-            files = sorted(f.name for f in src_dir.iterdir()
-                           if f.is_file())
-            if files:
-                info("Available:")
-                for f in files:
-                    print(f"    {C.W}{f}{C.RST}")
-            return
-
+        cs = [f for f in sd.iterdir() if f.is_file() and f.name.startswith(fn)]
+        if len(cs) == 1: src = cs[0]
+        elif len(cs) > 1: err("Ambiguous:"); [info(f"  {c.name}") for c in cs]; return
+        else: err(f"Not found in {sd.name}/: {fn}"); return
     dest = Path.cwd() / src.name
-
     if dest.exists():
-        print(f"  {C.Y}'{dest.name}' already exists in CWD{C.RST}")
-        response = input("  Overwrite? [y/N]: ").strip().lower()
-        if response != 'y':
-            warn("Cancelled.")
-            return
-
-    shutil.copy2(str(src), str(dest))
-    ok(f"Pull: {src.name} \u2192 {os.getcwd()}")
+        r = input(f"  {C.Y}'{dest.name}' exists in CWD{C.RST}\n  Overwrite? [y/N]: ").strip().lower()
+        if r != 'y': warn("Cancelled."); return
+    shutil.copy2(str(src), str(dest)); ok(f"Pull: {src.name} -> {os.getcwd()}")
 
 
 def cmd_commit(args):
-    """Handler for ``cTas commit``.
-
-    MOVE a file from CWD into the storage system.
-    The file is REMOVED from CWD after the move.
-
-    Flow: CWD ---commit (move)---> storage
-    """
-    filename = args.file
-    folder = args.folder
-
-    if not os.path.exists(filename):
+    fn = args.file; folder = args.folder
+    if not os.path.exists(fn):
         for ext in ('', '.tas', '.bat', '.sh'):
-            if os.path.exists(filename + ext):
-                filename = filename + ext
-                break
-        else:
-            err(f"Not found in CWD: {args.file}")
-            return
-
-    dest_dir = get_storage_path(folder)
-    if dest_dir is None:
-        err(f"Invalid folder: {folder}")
-        info("Use: tas, exe, sh, or macros")
-        return
-
-    if not ensure_storage():
-        return
-    dest = dest_dir / os.path.basename(filename)
-
+            if os.path.exists(fn + ext): fn = fn + ext; break
+        else: err(f"Not found: {args.file}"); return
+    dd = get_storage_path(folder)
+    if dd is None: err(f"Invalid folder: {folder}"); return
+    if not ensure_storage(): return
+    dest = dd / os.path.basename(fn)
     if dest.exists():
-        print(f"  {C.Y}'{dest.name}' already exists in "
-              f"{dest_dir.name}/{C.RST}")
-        response = input("  Overwrite? [y/N]: ").strip().lower()
-        if response != 'y':
-            warn("Cancelled.")
-            return
-
-    shutil.move(str(filename), str(dest))
-    ok(f"Commit: {os.path.basename(filename)} \u2192 {dest_dir}")
+        r = input(f"  {C.Y}'{dest.name}' exists in {dd.name}/{C.RST}\n  Overwrite? [y/N]: ").strip().lower()
+        if r != 'y': warn("Cancelled."); return
+    shutil.move(str(fn), str(dest)); ok(f"Commit: {os.path.basename(fn)} -> {dd}")
 
 
 def cmd_rollback(args):
-    """Handler for ``cTas rollback``.
-
-    MOVE a file from storage back to CWD.
-    The file is REMOVED from storage after the move.
-
-    Flow: CWD <--rollback (move)--- storage
-    """
-    filename = args.file
-    folder = args.folder
-
-    src_dir = get_storage_path(folder)
-    if src_dir is None:
-        err(f"Invalid folder: {folder}")
-        info("Use: tas, exe, sh, or macros")
-        return
-
-    ensure_storage()
-    src = src_dir / filename
-
+    fn = args.file; folder = args.folder
+    sd = get_storage_path(folder)
+    if sd is None: err(f"Invalid folder: {folder}"); return
+    ensure_storage(); src = sd / fn
     if not src.exists():
-        candidates = [
-            f for f in src_dir.iterdir()
-            if f.is_file() and f.name.startswith(filename)
-        ]
-        if len(candidates) == 1:
-            src = candidates[0]
-        elif len(candidates) > 1:
-            err("Ambiguous name:")
-            for c in candidates:
-                info(f"  {c.name}")
-            return
-        else:
-            err(f"Not found in {src_dir.name}/: {filename}")
-            files = sorted(f.name for f in src_dir.iterdir()
-                           if f.is_file())
-            if files:
-                info("Available:")
-                for f in files:
-                    print(f"    {C.W}{f}{C.RST}")
-            return
-
+        cs = [f for f in sd.iterdir() if f.is_file() and f.name.startswith(fn)]
+        if len(cs) == 1: src = cs[0]
+        elif len(cs) > 1: err("Ambiguous:"); [info(f"  {c.name}") for c in cs]; return
+        else: err(f"Not found in {sd.name}/: {fn}"); return
     dest = Path.cwd() / src.name
-
     if dest.exists():
-        print(f"  {C.Y}'{dest.name}' already exists in CWD{C.RST}")
-        response = input("  Overwrite? [y/N]: ").strip().lower()
-        if response != 'y':
-            warn("Cancelled.")
-            return
-
-    shutil.move(str(src), str(dest))
-    ok(f"Rollback: {src.name} \u2192 {os.getcwd()}")
+        r = input(f"  {C.Y}'{dest.name}' exists in CWD{C.RST}\n  Overwrite? [y/N]: ").strip().lower()
+        if r != 'y': warn("Cancelled."); return
+    shutil.move(str(src), str(dest)); ok(f"Rollback: {src.name} -> {os.getcwd()}")
 
 
-def cmd_storage(args):
-    """Handler for ``cTas storage``.  Displays storage contents."""
-    list_storage()
+def cmd_storage(args): list_storage()
 
-
-# ════════════════════════════════════════════════════════════════
-#  MACRO COMMANDS
-# ════════════════════════════════════════════════════════════════
 
 def cmd_macros(args):
-    """Handler for ``cTas macros``.  Lists all available macro files."""
     ensure_storage()
-    print(f"\n  {C.CY}{C.B}\u2550\u2550\u2550 Macros: {STORAGE_MACROS} "
-          f"\u2550\u2550\u2550{C.RST}\n")
-
+    print(f"\n  {C.CY}{C.B}\u2550\u2550\u2550 Macros: {STORAGE_MACROS} \u2550\u2550\u2550{C.RST}\n")
     macros = TasData.list_macros()
-
     if not macros:
-        print(f"  {C.DIM}(no macros){C.RST}")
-        print(f"\n  {C.DIM}Create a macro:{C.RST}")
-        print(f"    {C.G}cTas macro create movement "
-              f"\"0:UP\" \"1:UP\" \"2:RIGHT\"{C.RST}")
-        print(f"    {C.G}cTas macro record movement{C.RST}")
-        print(f"    {C.G}cTas push movement.tas macros{C.RST}")
-        print()
-        return
-
-    name_width = max(len(m[0]) for m in macros) + 2
-
-    print(f"  {C.DIM}{'NAME':<{name_width}} "
-          f"{'FRAMES':>8}  {'METHOD':<12} {'SIZE':>10}{C.RST}")
-    print(f"  {C.DIM}{'\u2500' * name_width} "
-          f"{'\u2500' * 8}  {'\u2500' * 12} {'\u2500' * 10}{C.RST}")
-
+        print(f"  {C.DIM}(no macros){C.RST}\n  {C.DIM}Create: cTas macro create NAME \"0:UP\" \"1:DOWN\"{C.RST}\n"); return
+    nw = max(len(m[0]) for m in macros) + 2
+    print(f"  {C.DIM}{'NAME':<{nw}} {'FRAMES':>8}  {'METHOD':<12} {'SIZE':>10}{C.RST}")
+    print(f"  {C.DIM}{'\u2500'*nw} {'\u2500'*8}  {'\u2500'*12} {'\u2500'*10}{C.RST}")
     for name, path, meta in macros:
-        frames_str = str(meta.get('frames', 0))
-        input_str = meta.get('input', '?')
-        size = meta.get('size', 0)
-        sz = f"{size} B" if size < 1024 else f"{size / 1024:.1f} KB"
-
-        print(f"  {C.G}{C.B}@{name:<{name_width - 1}}{C.RST} "
-              f"{C.W}{frames_str:>8}  {C.DIM}{input_str:<12} "
-              f"{sz:>10}{C.RST}")
-
+        sz = f"{meta['size']} B" if meta['size'] < 1024 else f"{meta['size']/1024:.1f} KB"
+        print(f"  {C.G}{C.B}@{name:<{nw-1}}{C.RST} {C.W}{meta['frames']:>8}  {C.DIM}{meta['input']:<12} {sz:>10}{C.RST}")
     print(f"\n  {C.DIM}Total: {len(macros)} macro(s){C.RST}")
-    print(f"\n  {C.DIM}Use in a .tas file:{C.RST}")
-    print(f"    {C.W}#import {macros[0][0]}.tas{C.RST}")
-    print(f"    {C.W}100:@{macros[0][0]}{C.RST}")
-    print()
+    print(f"  {C.DIM}Use: #import {macros[0][0]}.tas / 100:@{macros[0][0]}{C.RST}\n")
 
 
 def cmd_macro_create(args):
-    """Handler for ``cTas macro create NAME [frames...]``.
-
-    Creates a macro file from inline frame strings.
-    """
     name = args.name
-    frames = args.frames
-
-    if not name:
-        err("Macro name is required.")
-        return
-
-    if name.endswith('.tas'):
-        name = name[:-4]
-
-    ensure_storage()
-    dest = STORAGE_MACROS / f"{name}.tas"
-
+    if not name: err("Name required."); return
+    if name.endswith('.tas'): name = name[:-4]
+    ensure_storage(); dest = STORAGE_MACROS / f"{name}.tas"
     if dest.exists():
-        print(f"  {C.Y}Macro '{name}' already exists{C.RST}")
-        response = input("  Overwrite? [y/N]: ").strip().lower()
-        if response != 'y':
-            warn("Cancelled.")
-            return
-
-    if frames:
-        data = parse_inline_frames(frames)
-        data.input_method = "macro"
-        if not data.frames:
-            err("No valid frames provided.")
-            return
-
+        r = input(f"  {C.Y}'{name}' exists{C.RST}\n  Overwrite? [y/N]: ").strip().lower()
+        if r != 'y': warn("Cancelled."); return
+    if args.frames:
+        data = parse_inline_frames(args.frames); data.input_method = "macro"
+        if not data.frames: err("No valid frames."); return
         with open(dest, 'w', encoding='utf-8') as f:
-            data._write_header(f)
-            f.write("#\n")
-            for n in sorted(data.frames):
-                f.write(f"{n}:{','.join(data.frames[n])}\n")
-
-        ok(f"Macro @{name} created: {dest}")
-        info(f"Frames: {len(data.frames)}")
-        print(f"\n  {C.DIM}Use in a .tas file:{C.RST}")
-        print(f"    {C.W}#import {name}.tas{C.RST}")
-        print(f"    {C.W}50:@{name}{C.RST}")
-        print()
-    else:
-        err("Provide frames: cTas macro create NAME \"0:UP\" \"1:DOWN\"")
-        info("Or use: cTas macro record NAME")
+            data._write_header(f); f.write("#\n")
+            for n in sorted(data.frames): f.write(f"{n}:{','.join(data.frames[n])}\n")
+        ok(f"@{name} created: {dest}"); info(f"Frames: {len(data.frames)}")
+    else: err("Provide frames or use: cTas macro record NAME")
 
 
 def cmd_macro_record(args):
-    """Handler for ``cTas macro record NAME``.
-
-    Interactively records a new macro file.
-    """
     name = args.name
-
-    if not name:
-        err("Macro name is required.")
-        return
-
-    if name.endswith('.tas'):
-        name = name[:-4]
-
-    ensure_storage()
-    dest = STORAGE_MACROS / f"{name}.tas"
-
+    if not name: err("Name required."); return
+    if name.endswith('.tas'): name = name[:-4]
+    ensure_storage(); dest = STORAGE_MACROS / f"{name}.tas"
     if dest.exists():
-        print(f"  {C.Y}Macro '{name}' already exists{C.RST}")
-        response = input("  Overwrite? [y/N]: ").strip().lower()
-        if response != 'y':
-            warn("Cancelled.")
-            return
-
-    data = TasData()
-    data.input_method = "macro"
-
-    print(f"\n  {C.CY}{C.B}Recording macro @{name}{C.RST}")
-    print(f"  {C.DIM}Will be saved to: {dest}{C.RST}\n")
-
+        r = input(f"  {C.Y}'{name}' exists{C.RST}\n  Overwrite? [y/N]: ").strip().lower()
+        if r != 'y': warn("Cancelled."); return
+    data = TasData(); data.input_method = "macro"
+    print(f"\n  {C.CY}{C.B}Recording macro @{name}{C.RST}\n")
     interactive_record(data)
-
     if data.frames:
         print()
         with open(dest, 'w', encoding='utf-8') as f:
-            data._write_header(f)
-            f.write("#\n")
-            for n in sorted(data.frames):
-                f.write(f"{n}:{','.join(data.frames[n])}\n")
-
-        ok(f"Macro @{name} created: {dest}")
-        info(f"Frames: {len(data.frames)}")
-        print(f"\n  {C.DIM}Use in a .tas file:{C.RST}")
-        print(f"    {C.W}#import {name}.tas{C.RST}")
-        print(f"    {C.W}50:@{name}{C.RST}")
-        print()
-    else:
-        warn("No frames recorded.")
+            data._write_header(f); f.write("#\n")
+            for n in sorted(data.frames): f.write(f"{n}:{','.join(data.frames[n])}\n")
+        ok(f"@{name} created: {dest}"); info(f"Frames: {len(data.frames)}")
+    else: warn("No frames recorded.")
 
 
 def cmd_macro_delete(args):
-    """Handler for ``cTas macro delete NAME``.
-
-    Deletes a macro file from storage.
-    """
     name = args.name
-    if not name:
-        err("Macro name is required.")
-        return
-    if name.endswith('.tas'):
-        name = name[:-4]
-
-    ensure_storage()
-    target = STORAGE_MACROS / f"{name}.tas"
-
-    if target.exists():
-        os.remove(target)
-        ok(f"Macro @{name} deleted: {target}")
-    else:
-        err(f"Macro not found: @{name}")
-        macros = TasData.list_macros()
-        if macros:
-            info("Available macros:")
-            for macro_name, _, _ in macros:
-                print(f"    {C.W}@{macro_name}{C.RST}")
+    if not name: err("Name required."); return
+    if name.endswith('.tas'): name = name[:-4]
+    ensure_storage(); t = STORAGE_MACROS / f"{name}.tas"
+    if t.exists(): os.remove(t); ok(f"@{name} deleted: {t}")
+    else: err(f"Not found: @{name}")
 
 
 def cmd_macro_info(args):
-    """Handler for ``cTas macro info NAME``.
-
-    Shows detailed information about a macro, including its
-    frame-by-frame timeline.
-    """
     name = args.name
-    if not name:
-        err("Macro name is required.")
-        return
-    if name.endswith('.tas'):
-        name = name[:-4]
-
-    ensure_storage()
-    target = STORAGE_MACROS / f"{name}.tas"
-
-    # Search in multiple locations
-    if not target.exists():
-        for search_dir in [STORAGE_TAS, Path('.')]:
-            candidate = search_dir / f"{name}.tas"
-            if candidate.exists():
-                target = candidate
-                break
-        else:
-            err(f"Macro not found: @{name}")
-            return
-
-    data = TasData.load(str(target))
-    if not data.frames:
-        err(f"Macro is empty: @{name}")
-        return
-
-    sorted_frames = sorted(data.frames.keys())
-    max_frame = max(sorted_frames)
-    frame_width = max(4, len(str(max_frame)))
-
-    print(f"\n  {C.CY}{C.B}\u2550\u2550\u2550 Macro: @{name} "
-          f"\u2550\u2550\u2550{C.RST}")
-    print(f"  {C.DIM}File: {target}{C.RST}")
-    print(f"  {C.DIM}Method: {data.input_method} | "
-          f"Frames: {len(data.frames)} | "
-          f"Duration: {(max_frame - min(sorted_frames) + 1) / 60:.2f}s"
-          f"{C.RST}")
-    print()
-
-    divider = "\u2500" * (frame_width + 2)
-    print(f"  {C.DIM}{divider}\u253c"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500{C.RST}")
-
-    for n in sorted_frames:
-        buttons = data.frames[n]
-        frame_str = str(n).zfill(frame_width)
-        colored = [color_button(b) for b in buttons]
-        print(f"  {C.W}{frame_str}{C.RST} {C.DIM}\u2502{C.RST} "
-              f"{' '.join(colored)}")
-
-    print(f"  {C.DIM}{divider}\u253c"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500"
-          f"\u2500\u2500\u2500{C.RST}")
-
-    print(f"\n  {C.DIM}Use in a .tas file:{C.RST}")
-    print(f"    {C.W}#import {name}.tas{C.RST}")
-    print(f"    {C.W}100:@{name}{C.RST}")
-    print()
+    if not name: err("Name required."); return
+    if name.endswith('.tas'): name = name[:-4]
+    ensure_storage(); t = STORAGE_MACROS / f"{name}.tas"
+    if not t.exists():
+        for d in [STORAGE_TAS, Path('.')]:
+            c = d / f"{name}.tas"
+            if c.exists(): t = c; break
+        else: err(f"Not found: @{name}"); return
+    data = TasData.load(str(t))
+    if not data.frames: err(f"Empty: @{name}"); return
+    sf = sorted(data.frames.keys()); mf = max(sf); fw = max(4, len(str(mf)))
+    print(f"\n  {C.CY}{C.B}\u2550\u2550\u2550 Macro: @{name} \u2550\u2550\u2550{C.RST}")
+    print(f"  {C.DIM}Method: {data.input_method} | Frames: {len(data.frames)} | Duration: {(mf-min(sf)+1)/60:.2f}s{C.RST}\n")
+    dv = "\u2500" * (fw + 2); print(f"  {C.DIM}{dv}\u253c{'\u2500'*30}{C.RST}")
+    for n in sf:
+        fs2 = str(n).zfill(fw)
+        print(f"  {C.W}{fs2}{C.RST} {C.DIM}\u2502{C.RST} {' '.join(color_button(b) for b in data.frames[n])}")
+    print(f"  {C.DIM}{dv}\u253c{'\u2500'*30}{C.RST}")
+    print(f"  {C.DIM}Use: #import {name}.tas / 100:@{name}{C.RST}\n")
 
 
 def _dispatch_macro(args):
-    """Dispatch macro subcommand based on the action argument.
-
-    Accepted actions:
-        create, new, add   \u2192 ``cmd_macro_create``
-        record, rec        \u2192 ``cmd_macro_record``
-        delete, del, rm    \u2192 ``cmd_macro_delete``
-        info, show, view   \u2192 ``cmd_macro_info``
-        list, ls           \u2192 ``cmd_macros``
-    """
-    action = args.macro_action.lower()
-    if action in ('create', 'new', 'add'):
-        cmd_macro_create(args)
-    elif action in ('record', 'rec', 'gravar'):
-        cmd_macro_record(args)
-    elif action in ('delete', 'del', 'rm', 'remove'):
-        cmd_macro_delete(args)
-    elif action in ('info', 'show', 'view', 'detalhes'):
-        cmd_macro_info(args)
-    elif action in ('list', 'ls'):
-        cmd_macros(args)
-    else:
-        err(f"Unknown action: {action}")
-        info("Use: create, record, delete, info, list")
-
-
-# ════════════════════════════════════════════════════════════════
-#  DETAILED HELP TEXT (one entry per command)
-# ════════════════════════════════════════════════════════════════
-
-HELP_TOPICS = {
-
-"record": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas record \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}Record frame-by-frame inputs and save as .tas in storage.{C.RST}
-
-  {C.B}USAGE:{C.RST}
-    cTas record [options] [frames...]
-
-  {C.B}OPTIONS:{C.RST}
-    -m, --mode      keyboard | controller | misto (default: keyboard)
-    -s, --save      executable | data (default: executable)
-    -o, --output    Output filename (default: output.tas)
-
-  {C.B}INLINE FRAMES:{C.RST}
-    Format: "FRAME:BUTTON1,BUTTON2,..."
-    If omitted, enters interactive mode.
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas record{C.RST}
-      Interactive mode
-
-    {C.G}cTas record "0:ENTER" "10:DOWN,ENTER" "30:RIGHT,A"{C.RST}
-      Inline frames
-
-    {C.G}cTas record -o game.tas -s data "0:SPACE" "1:SPACE"{C.RST}
-      Custom name + data-only format""",
-
-"edit": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas edit \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}Open an existing .tas file for interactive editing.
-  Searches CWD first, then ~/.clienter-tas/tas/.{C.RST}
-
-  {C.B}USAGE:{C.RST}
-    cTas edit FILE [FROM] [TO] [options]
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas edit output.tas{C.RST}
-    {C.G}cTas edit output.tas 10 50 -o new.tas{C.RST}""",
-
-"exec": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas exec \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}Execute a .tas file with a countdown timer.
-  Macros are resolved automatically.  Searches CWD then storage.{C.RST}
-
-  {C.B}USAGE:{C.RST}
-    cTas exec FILE [TIMER] [MODE]
-
-  {C.B}MODES:{C.RST}
-    {C.G}tap{C.RST}   Press and release each frame (default)
-    {C.G}hold{C.RST}  Hold keys across frames (for games)
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas exec output.tas{C.RST}          3s timer, tap
-    {C.G}cTas exec output.tas 5 hold{C.RST}   5s timer, hold
-    {C.G}cTas exec output.tas 0 hold{C.RST}   no timer, hold""",
-
-"timeline": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas timeline \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}Display a visual, color-coded timeline of a .tas file.
-  Macros are resolved before display.{C.RST}
-
-  {C.B}USAGE:{C.RST}
-    cTas timeline FILE [options]
-
-  {C.B}OPTIONS:{C.RST}
-    --from N        Start frame (default: first with input)
-    --to N          End frame (default: last with input)
-    -c, --compact   No per-type coloring
-    -g, --gaps      Show empty frame indicators
-
-  {C.B}COLORS:{C.RST}
-    {C.CY}cyan{C.RST}       Arrows (UP DOWN LEFT RIGHT)
-    {C.G}green{C.RST}       Actions (A B X Y ENTER SPACE)
-    {C.M}magenta{C.RST}     Shoulders / F-keys (L R F1-F12)
-    {C.Y}yellow{C.RST}      Mouse / Numbers
-    {C.RD}red{C.RST}        Cancel (ESC DELETE BACKSPACE)
-    {C.DIM}dim{C.RST}        Modifiers (SHIFT CTRL ALT TAB)
-    {C.W}white{C.RST}       Other
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas timeline output.tas{C.RST}
-    {C.G}cTas timeline output.tas --from 10 --to 50{C.RST}
-    {C.G}cTas timeline output.tas -g{C.RST}
-    {C.G}cTas timeline output.tas -c -g{C.RST}""",
-
-"delete": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas delete \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}Delete files from CWD AND storage.{C.RST}
-
-  {C.B}MODES:{C.RST}
-    {C.G}tas{C.RST}   Only the .tas file (default)
-    {C.G}all{C.RST}   .tas + .bat + .sh everywhere
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas delete output.tas{C.RST}
-    {C.G}cTas delete output.tas all{C.RST}""",
-
-"convert": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas convert \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}Convert between .tas and human-readable .txt formats.{C.RST}
-
-  {C.B}MODES:{C.RST}
-    {C.G}auto{C.RST}     Detect from file extensions
-    {C.G}tas2txt{C.RST}  .tas \u2192 .txt
-    {C.G}txt2tas{C.RST}  .txt \u2192 .tas (executable)
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas convert output.tas report.txt{C.RST}
-    {C.G}cTas convert report.txt output.tas{C.RST}""",
-
-"macros": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas macros \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}List all available macros in ~/.clienter-tas/macros/{C.RST}
-
-  {C.B}USAGE:{C.RST}
-    cTas macros
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas macros{C.RST}""",
-
-"macro": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas macro \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}Manage macros \u2014 reusable sequences of frames.{C.RST}
-
-  {C.B}USAGE:{C.RST}
-    cTas macro create  NAME [frames...]    Create macro inline
-    cTas macro record  NAME               Create macro interactively
-    cTas macro delete  NAME               Delete a macro
-    cTas macro info    NAME               Show macro details
-
-  {C.B}HOW IT WORKS:{C.RST}
-    1. Create a macro (a reusable sequence of frames)
-    2. In any .tas recording, type: import NAME.tas
-    3. Then use: @NAME at any frame
-
-  {C.B}CREATING MACROS:{C.RST}
-    {C.G}cTas macro create movement "0:UP" "1:UP" "2:RIGHT,UP" "3:RIGHT"{C.RST}
-    {C.G}cTas macro record attack{C.RST}       (interactive)
-
-  {C.B}USING IN A .TAS (interactive recorder):{C.RST}
-    Frame[0] = ENTER
-    Frame[1] = import movement.tas       \u2190 IMPORT FIRST
-    Frame[2] = import attack.tas
-    Frame[50] = @movement                \u2190 THEN use @name
-    Frame[100] = A
-    Frame[105] = @attack
-    Frame[150] = @movement               \u2190 reuse any number of times
-
-  {C.B}USING IN A .TAS (file editor):{C.RST}
-    {C.W}#import movement.tas{C.RST}
-    {C.W}#import attack.tas{C.RST}
-    {C.W}#{C.RST}
-    {C.W}0:ENTER{C.RST}
-    {C.W}50:@movement{C.RST}
-    {C.W}100:A{C.RST}
-    {C.W}105:@attack{C.RST}
-    {C.W}150:@movement{C.RST}
-
-  {C.B}RESOLUTION:{C.RST}
-    If movement.tas has: 0:UP  1:UP  2:RIGHT,UP  3:RIGHT
-    And we use 50:@movement, then:
-      Frame 50 = UP
-      Frame 51 = UP
-      Frame 52 = RIGHT,UP
-      Frame 53 = RIGHT
-
-  {C.B}COMMANDS:{C.RST}
-    {C.G}cTas macros{C.RST}                   List all macros
-    {C.G}cTas macro create NAME [frames]{C.RST}  Create inline
-    {C.G}cTas macro record NAME{C.RST}        Create interactively
-    {C.G}cTas macro info NAME{C.RST}          Show details
-    {C.G}cTas macro delete NAME{C.RST}        Delete
-
-  {C.B}STORAGE:{C.RST}
-    Macros live in: {STORAGE_MACROS}
-    Any .tas file can be imported as a macro.""",
-
-"push": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas push \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}COPY a file from CWD to storage (keeps the original in CWD).{C.RST}
-
-  {C.B}FOLDERS:{C.RST}
-    tas, exe, sh, macros
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas push output.tas tas{C.RST}
-    {C.G}cTas push movement.tas macros{C.RST}
-    {C.G}cTas push output.tas.bat exe{C.RST}""",
-
-"pull": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas pull \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}COPY a file from storage to CWD (keeps the original in storage).{C.RST}
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas pull output.tas tas{C.RST}
-    {C.G}cTas pull movement.tas macros{C.RST}""",
-
-"commit": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas commit \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}MOVE a file from CWD into storage (REMOVES from CWD).{C.RST}
-
-  {C.B}DIFFERENCE:{C.RST}
-    push   = copy (keeps in CWD)
-    commit = move (removes from CWD)
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas commit output.tas tas{C.RST}
-    {C.G}cTas commit movement.tas macros{C.RST}""",
-
-"rollback": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas rollback \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}MOVE a file from storage to CWD (REMOVES from storage).{C.RST}
-
-  {C.B}DIFFERENCE:{C.RST}
-    pull     = copy (keeps in storage)
-    rollback = move (removes from storage)
-
-  {C.B}EXAMPLES:{C.RST}
-    {C.G}cTas rollback output.tas tas{C.RST}
-    {C.G}cTas rollback movement.tas macros{C.RST}""",
-
-"storage": f"""{C.CY}{C.B}
-  \u2550\u2550\u2550 cTas storage \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550{C.RST}
-
-  {C.W}Display the full contents of the storage system.{C.RST}
-
-  {C.B}LOCATION:{C.RST}
-    {STORAGE_ROOT}
-
-  {C.B}STRUCTURE:{C.RST}
-    {STORAGE_ROOT}/
-    \u251c\u2500\u2500 tas/        .tas data and script files
-    \u251c\u2500\u2500 exe/        .bat Windows launchers
-    \u251c\u2500\u2500 sh/         .sh Unix launchers
-    \u2514\u2500\u2500 macros/     Reusable macro files
-
-  {C.B}FILE FLOW:{C.RST}
-    CWD ---push (copy)---> storage
-    CWD <--pull (copy)---- storage
-    CWD ---commit (move)-> storage
-    CWD <--rollback (move) storage
-
-  {C.B}USAGE:{C.RST}
-    cTas storage""",
-}
+    a = args.macro_action.lower()
+    if a in ('create','new','add'): cmd_macro_create(args)
+    elif a in ('record','rec'): cmd_macro_record(args)
+    elif a in ('delete','del','rm','remove'): cmd_macro_delete(args)
+    elif a in ('info','show','view'): cmd_macro_info(args)
+    elif a in ('list','ls'): cmd_macros(args)
+    else: err(f"Unknown: {a}"); info("Use: create, record, delete, info, list")
 
 
 # ════════════════════════════════════════════════════════════════
 #  HELP SYSTEM
 # ════════════════════════════════════════════════════════════════
 
+HELP_TOPICS = {
+"record": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas record \u2550\u2550\u2550{C.RST}\n  {C.W}Record frame-by-frame inputs.{C.RST}\n  {C.B}USAGE:{C.RST} cTas record [-d DEVICE] [options] [frames...]\n  {C.B}OPTIONS:{C.RST}\n    -d, --device    keyboard|xinput|sdl (default: keyboard)\n    -m, --mode      keyboard|controller|misto\n    -s, --save      executable|data\n    -o, --output    Filename\n  {C.B}EXAMPLES:{C.RST}\n    {C.G}cTas record -d keyboard{C.RST}   Interactive keyboard\n    {C.G}cTas record -d xinput{C.RST}     Xbox controller polling\n    {C.G}cTas record -d sdl{C.RST}        SDL/pygame controller""",
+"edit": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas edit \u2550\u2550\u2550{C.RST}\n  {C.W}Edit existing .tas interactively.{C.RST}\n  {C.B}USAGE:{C.RST} cTas edit FILE [FROM] [TO]""",
+"exec": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas exec \u2550\u2550\u2550{C.RST}\n  {C.W}Execute a .tas with countdown.{C.RST}\n  {C.B}USAGE:{C.RST} cTas exec FILE [TIMER] [MODE] [-d DEVICE] [--sync]\n  {C.B}DEVICES:{C.RST}\n    {C.G}keyboard{C.RST}   pynput + pyautogui (default)\n    {C.G}vgamepad{C.RST}   Virtual Xbox 360 controller\n    {C.G}vigem{C.RST}      Virtual DualShock 4 controller\n    {C.G}misto{C.RST}     keyboard + vgamepad mixed\n  {C.B}MODES:{C.RST}\n    {C.G}tap{C.RST}     Press and release each frame\n    {C.G}hold{C.RST}    Hold keys across frames\n  {C.B}OPTIONS:{C.RST}\n    --sync  Deterministic timing\n  {C.B}EXAMPLES:{C.RST}\n    {C.G}cTas exec output.tas 3 -d keyboard{C.RST}\n    {C.G}cTas exec output.tas 5 hold -d vgamepad{C.RST}\n    {C.G}cTas exec output.tas 3 -d misto --sync{C.RST}""",
+"backends": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas backends \u2550\u2550\u2550{C.RST}\n  {C.W}List available input backends.{C.RST}\n\n  {C.B}BACKENDS:{C.RST}\n    keyboard    pynput + pyautogui     (record + execute)\n    xinput      Xbox via XInput        (record, Windows)\n    vgamepad    Virtual Xbox 360        (execute, vgamepad lib)\n    sdl         SDL2 / pygame          (record, cross-platform)\n    vigem       Virtual DualShock 4     (execute, vgamepad lib)\n    misto       keyboard + vgamepad    (execute, mixed)""",
+"timeline": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas timeline \u2550\u2550\u2550{C.RST}\n  {C.W}Visual color-coded timeline.{C.RST}\n  {C.B}USAGE:{C.RST} cTas timeline FILE [--from N] [--to N] [-g] [-c]""",
+"stats": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas stats \u2550\u2550\u2550{C.RST}\n  {C.W}Replay analytics and statistics.{C.RST}\n  {C.B}USAGE:{C.RST} cTas stats FILE [--heatmap]\n  Shows: Overview, Metrics, Button frequency, Hold duration, Combos, Heatmap, Mouse movement""",
+"recmouse": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas recmouse \u2550\u2550\u2550{C.RST}\n  {C.W}Mouse position recorder.{C.RST}\n  Ctrl+Alt+C = capture | Esc = finish""",
+"macros": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas macros \u2550\u2550\u2550{C.RST}\n  {C.W}List available macros.{C.RST}""",
+"macro": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas macro \u2550\u2550\u2550{C.RST}\n  {C.W}Manage macros.{C.RST}\n  cTas macro create NAME [frames...]\n  cTas macro record NAME\n  cTas macro delete NAME\n  cTas macro info NAME""",
+"delete": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas delete \u2550\u2550\u2550{C.RST}\n  {C.W}Delete files from CWD and storage.{C.RST}\n  cTas delete FILE [tas|all]""",
+"convert": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas convert \u2550\u2550\u2550{C.RST}\n  {C.W}Convert .tas <-> .txt.{C.RST}""",
+"push": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas push \u2550\u2550\u2550{C.RST}\n  {C.W}COPY CWD -> storage.{C.RST}\n  Folders: tas, exe, sh, macros""",
+"pull": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas pull \u2550\u2550\u2550{C.RST}\n  {C.W}COPY storage -> CWD.{C.RST}""",
+"commit": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas commit \u2550\u2550\u2550{C.RST}\n  {C.W}MOVE CWD -> storage.{C.RST}""",
+"rollback": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas rollback \u2550\u2550\u2550{C.RST}\n  {C.W}MOVE storage -> CWD.{C.RST}""",
+"storage": f"""{C.CY}{C.B}\n  \u2550\u2550\u2550 cTas storage \u2550\u2550\u2550{C.RST}\n  {C.W}Display storage contents.{C.RST}\n  Location: {STORAGE_ROOT}""",
+}
+
+
 def show_general_help():
-    """Print the main help text shown by ``cTas help``."""
     print(f"""{C.CY}{C.B}
    \u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557
    \u2551     cTas v{VERSION}                      \u2551
-   \u2551     clienter-tas CLI                  \u2551
+   \u2551     Multi-Device TAS CLI              \u2551
    \u255a\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255d{C.RST}
 
   {C.W}Tool-Assisted Speedrun Input Recorder, Executor & Storage{C.RST}
 
   {C.B}COMMANDS:{C.RST}
 
-    {C.G}record{C.RST}      Record frame-by-frame inputs
-    {C.G}edit{C.RST}        Edit an existing .tas file
-    {C.G}exec{C.RST}        Execute a .tas with countdown timer
-    {C.G}timeline{C.RST}    Visual timeline of a .tas file
+    {C.G}record{C.RST}      Record inputs [-d keyboard|xinput|sdl]
+    {C.G}edit{C.RST}        Edit existing .tas file
+    {C.G}exec{C.RST}        Execute [-d keyboard|vgamepad|vigem|misto]
+    {C.G}timeline{C.RST}    Visual timeline
+    {C.G}stats{C.RST}       Replay analytics & statistics
+    {C.G}backends{C.RST}    List available input backends
+    {C.G}recmouse{C.RST}    Record mouse positions
     {C.G}delete{C.RST}      Delete files
     {C.G}convert{C.RST}     Convert .tas <-> .txt
 
-    {C.G}macros{C.RST}      List available macros
-    {C.G}macro{C.RST}       Create / delete / info for macros
-
-    {C.G}push{C.RST}        Copy CWD -> storage (keeps CWD)
-    {C.G}pull{C.RST}        Copy storage -> CWD (keeps storage)
-    {C.G}commit{C.RST}      Move CWD -> storage (removes CWD)
-    {C.G}rollback{C.RST}    Move storage -> CWD (removes storage)
+    {C.G}macros{C.RST}      List macros
+    {C.G}macro{C.RST}       Create / record / delete / info
+    {C.G}push/pull{C.RST}   Copy between CWD and storage
+    {C.G}commit/rollback{C.RST}  Move between CWD and storage
     {C.G}storage{C.RST}     Show storage contents
 
-  {C.B}STORAGE:{C.RST}
+  {C.B}MULTI-DEVICE:{C.RST}
 
-    {C.DIM}{STORAGE_ROOT}/{C.RST}
-    {C.DIM}\u251c\u2500\u2500 tas/       .tas files{C.RST}
-    {C.DIM}\u251c\u2500\u2500 exe/       .bat launchers{C.RST}
-    {C.DIM}\u251c\u2500\u2500 sh/        .sh launchers{C.RST}
-    {C.DIM}\u2514\u2500\u2500 macros/    Reusable macros{C.RST}
+    {C.DIM}Record with any input device:{C.RST}
+    {C.G}cTas record -d keyboard{C.RST}      Keyboard + mouse
+    {C.G}cTas record -d xinput{C.RST}        Xbox controller (Win)
+    {C.G}cTas record -d sdl{C.RST}           SDL/pygame controller
 
-  {C.B}EXAMPLES:{C.RST}
+    {C.DIM}Execute on any output device:{C.RST}
+    {C.G}cTas exec output.tas -d keyboard{C.RST}    Keyboard + mouse
+    {C.G}cTas exec output.tas -d vgamepad{C.RST}    Virtual Xbox 360
+    {C.G}cTas exec output.tas -d vigem{C.RST}       Virtual DS4
+    {C.G}cTas exec output.tas -d misto{C.RST}       KB + gamepad
 
-    {C.DIM}# Record{C.RST}
-    {C.G}cTas record "0:ENTER" "10:DOWN,ENTER" "30:A,RIGHT"{C.RST}
+    {C.DIM}Controller button format in .tas:{C.RST}
+    {C.W}0:A,B{C.RST}                        Face buttons
+    {C.W}10:DPAD_DOWN,LB{C.RST}              DPad & bumpers
+    {C.W}20:LT(0.8),RT(0.5){C.RST}          Triggers
+    {C.W}30:LSTICK(0.5,0.0){C.RST}          Analog sticks
 
-    {C.DIM}# Edit{C.RST}
-    {C.G}cTas edit output.tas 10{C.RST}
-
-    {C.DIM}# Execute{C.RST}
-    {C.G}cTas exec output.tas 5 hold{C.RST}
-
-    {C.DIM}# Timeline{C.RST}
-    {C.G}cTas timeline output.tas{C.RST}
-    {C.G}cTas timeline output.tas --from 0 --to 30 -g{C.RST}
-
-    {C.DIM}# Macros{C.RST}
-    {C.G}cTas macro create movement "0:UP" "1:UP" "2:RIGHT"{C.RST}
-    {C.G}cTas macro record attack{C.RST}
-    {C.G}cTas macros{C.RST}
-    {C.G}cTas macro info movement{C.RST}
-
-    {C.DIM}# In a .tas file:{C.RST}
-    {C.DIM}#import movement.tas{C.RST}
-    {C.DIM}#import attack.tas{C.RST}
-    {C.DIM}50:@movement{C.RST}
-    {C.DIM}100:@attack{C.RST}
-
-    {C.DIM}# Convert{C.RST}
-    {C.G}cTas convert output.tas output.txt{C.RST}
-
-    {C.DIM}# Storage{C.RST}
-    {C.G}cTas push output.tas tas{C.RST}
-    {C.G}cTas pull output.tas tas{C.RST}
-    {C.G}cTas commit output.tas tas{C.RST}
-    {C.G}cTas rollback output.tas tas{C.RST}
-    {C.G}cTas storage{C.RST}
-
-    {C.DIM}# Help{C.RST}
-    {C.G}cTas help{C.RST}
-    {C.G}cTas help timeline{C.RST}
-    {C.G}cTas help macro{C.RST}
+    {C.DIM}Help:{C.RST}
+    {C.G}cTas help backends{C.RST}
+    {C.G}cTas help exec{C.RST}
 """)
 
 
-def show_detailed_help(command):
-    """Print detailed help for a specific command.
-
-    Args:
-        command (str): Command name (e.g., ``'record'``, ``'timeline'``).
-    """
-    command = command.lower().strip()
-    if command in HELP_TOPICS:
-        print(HELP_TOPICS[command])
-    else:
-        err(f"Unknown command: {command}")
-        info(f"Available: {', '.join(sorted(HELP_TOPICS.keys()))}")
+def show_detailed_help(topic):
+    topic = topic.lower().strip()
+    if topic in HELP_TOPICS: print(HELP_TOPICS[topic])
+    else: err(f"Unknown: {topic}"); info(f"Available: {', '.join(sorted(HELP_TOPICS.keys()))}")
 
 
 # ════════════════════════════════════════════════════════════════
-#  ARGPARSE CLI DEFINITION
+#  ARGPARSE
 # ════════════════════════════════════════════════════════════════
 
 def create_parser():
-    """Build the ``argparse`` parser with all subcommands.
-
-    Returns:
-        argparse.ArgumentParser: The fully configured parser.
-    """
-    parser = argparse.ArgumentParser(
-        prog='cTas',
-        add_help=False,
-        description=f'cTas v{VERSION} - Tool-Assisted Speedrun CLI',
-    )
-    parser.add_argument(
-        '--version', action='version', version=f'cTas v{VERSION}',
-    )
-    parser.add_argument(
-        '-h', '--help', nargs='?', const='__general__', default=None,
-    )
-
+    parser = argparse.ArgumentParser(prog='cTas', add_help=False, description=f'cTas v{VERSION}')
+    parser.add_argument('--version', action='version', version=f'cTas v{VERSION}')
+    parser.add_argument('-h', '--help', nargs='?', const='__general__', default=None)
     sub = parser.add_subparsers(dest='command')
 
-    # record
     rec = sub.add_parser('record', add_help=False)
     rec.add_argument('-m', '--mode', default='keyboard')
     rec.add_argument('-s', '--save', default='executable')
     rec.add_argument('-o', '--output', default=None)
+    rec.add_argument('-d', '--device', default='keyboard')
     rec.add_argument('frames', nargs='*')
     rec.set_defaults(func=cmd_record)
 
-    # edit
     ed = sub.add_parser('edit', add_help=False)
     ed.add_argument('tas_file')
     ed.add_argument('from_frame', type=int, nargs='?', default=0)
@@ -2845,14 +2298,14 @@ def create_parser():
     ed.add_argument('-o', '--output', default=None)
     ed.set_defaults(func=cmd_edit)
 
-    # exec
     ex = sub.add_parser('exec', add_help=False)
     ex.add_argument('tas_file')
     ex.add_argument('timer', type=float, nargs='?', default=3.0)
     ex.add_argument('exec_mode', nargs='?', default='tap')
+    ex.add_argument('-d', '--device', default='keyboard')
+    ex.add_argument('--sync', action='store_true', default=False)
     ex.set_defaults(func=cmd_exec)
 
-    # timeline
     tl = sub.add_parser('timeline', add_help=False)
     tl.add_argument('tas_file')
     tl.add_argument('--from', dest='tl_from', type=int, default=None)
@@ -2861,139 +2314,65 @@ def create_parser():
     tl.add_argument('-g', '--gaps', action='store_true')
     tl.set_defaults(func=cmd_timeline)
 
-    # delete
+    st = sub.add_parser('stats', add_help=False)
+    st.add_argument('tas_file')
+    st.add_argument('--heatmap', '-hm', action='store_true', default=False)
+    st.set_defaults(func=cmd_stats)
+
+    be = sub.add_parser('backends', add_help=False)
+    be.set_defaults(func=cmd_backends)
+
+    rm = sub.add_parser('recmouse', add_help=False)
+    rm.set_defaults(func=cmd_recmouse)
+
     dl = sub.add_parser('delete', add_help=False)
-    dl.add_argument('tas_file')
-    dl.add_argument('delete_mode', nargs='?', default='tas')
+    dl.add_argument('tas_file'); dl.add_argument('delete_mode', nargs='?', default='tas')
     dl.set_defaults(func=cmd_delete)
 
-    # convert
     cv = sub.add_parser('convert', add_help=False)
-    cv.add_argument('input')
-    cv.add_argument('output')
-    cv.add_argument('convert_mode', nargs='?', default='auto')
+    cv.add_argument('input'); cv.add_argument('output'); cv.add_argument('convert_mode', nargs='?', default='auto')
     cv.set_defaults(func=cmd_convert)
 
-    # push
-    pu = sub.add_parser('push', add_help=False)
-    pu.add_argument('file')
-    pu.add_argument('folder')
-    pu.set_defaults(func=cmd_push)
+    for name, func in [('push', cmd_push), ('pull', cmd_pull), ('commit', cmd_commit), ('rollback', cmd_rollback)]:
+        p = sub.add_parser(name, add_help=False); p.add_argument('file'); p.add_argument('folder'); p.set_defaults(func=func)
 
-    # pull
-    pl = sub.add_parser('pull', add_help=False)
-    pl.add_argument('file')
-    pl.add_argument('folder')
-    pl.set_defaults(func=cmd_pull)
+    sub.add_parser('storage', add_help=False).set_defaults(func=cmd_storage)
+    sub.add_parser('macros', add_help=False).set_defaults(func=cmd_macros)
 
-    # commit
-    cm = sub.add_parser('commit', add_help=False)
-    cm.add_argument('file')
-    cm.add_argument('folder')
-    cm.set_defaults(func=cmd_commit)
-
-    # rollback
-    rb = sub.add_parser('rollback', add_help=False)
-    rb.add_argument('file')
-    rb.add_argument('folder')
-    rb.set_defaults(func=cmd_rollback)
-
-    # storage
-    st = sub.add_parser('storage', add_help=False)
-    st.set_defaults(func=cmd_storage)
-
-    # macros
-    ml = sub.add_parser('macros', add_help=False)
-    ml.set_defaults(func=cmd_macros)
-
-    # macro
     mc = sub.add_parser('macro', add_help=False)
-    mc.add_argument('macro_action')
-    mc.add_argument('name', nargs='?', default=None)
-    mc.add_argument('frames', nargs='*')
+    mc.add_argument('macro_action'); mc.add_argument('name', nargs='?', default=None); mc.add_argument('frames', nargs='*')
     mc.set_defaults(func=lambda a: _dispatch_macro(a))
 
-    # help
     hp = sub.add_parser('help', add_help=False)
     hp.add_argument('topic', nargs='?', default=None)
-    hp.set_defaults(
-        func=lambda a: show_detailed_help(a.topic)
-        if a.topic else show_general_help()
-    )
+    hp.set_defaults(func=lambda a: show_detailed_help(a.topic) if a.topic else show_general_help())
 
     return parser
 
 
 # ════════════════════════════════════════════════════════════════
-#  MAIN ENTRY POINT
+#  MAIN
 # ════════════════════════════════════════════════════════════════
 
 def main():
-    """Main entry point for the cTas CLI.
-
-    Handles argument parsing and command dispatch.
-
-    Special handling:
-    - ``--version`` is handled *before* argparse to work around
-      silent-fail bugs with ``argparse``'s ``version`` action on
-      Anaconda/Windows.
-    - ``--help [COMMAND]`` and ``help [COMMAND]`` route to the
-      detailed help system.
-    - ``SystemExit`` from argparse is caught silently.
-    """
     argv = sys.argv[1:]
-
-    # Handle --version BEFORE argparse (Anaconda/Windows compatibility)
-    if '--version' in argv:
-        sys.stdout.write(f'cTas v{VERSION}\n')
-        sys.stdout.flush()
-        return
-
-    # Handle --help [command]
+    if '--version' in argv: sys.stdout.write(f'cTas v{VERSION}\n'); sys.stdout.flush(); return
     if '--help' in argv or '-h' in argv:
-        flag = '--help' if '--help' in argv else '-h'
-        idx = argv.index(flag)
-        if idx + 1 < len(argv) and argv[idx + 1] in HELP_TOPICS:
-            show_detailed_help(argv[idx + 1])
-            return
-        show_general_help()
-        return
-
-    # Handle 'help [command]'
+        flag = '--help' if '--help' in argv else '-h'; idx = argv.index(flag)
+        if idx + 1 < len(argv) and argv[idx+1] in HELP_TOPICS: show_detailed_help(argv[idx+1]); return
+        show_general_help(); return
     if argv and argv[0] == 'help':
-        if len(argv) >= 2:
-            show_detailed_help(argv[1])
-        else:
-            show_general_help()
-        return
-
-    # No arguments: show help
-    if not argv:
-        show_general_help()
-        return
-
-    # Parse and dispatch
+        show_detailed_help(argv[1]) if len(argv) >= 2 else show_general_help(); return
+    if not argv: show_general_help(); return
     try:
-        parser = create_parser()
-        args = parser.parse_args(argv)
-    except SystemExit:
-        # argparse calls sys.exit() on parse errors
-        return
-    except Exception as e:
-        err(f"Parser error: {e}")
-        show_general_help()
-        return
-
+        parser = create_parser(); args = parser.parse_args(argv)
+    except SystemExit: return
+    except Exception as e: err(f"Parser error: {e}"); show_general_help(); return
     if hasattr(args, 'func'):
-        try:
-            args.func(args)
-        except KeyboardInterrupt:
-            print(f"\n  {C.DIM}Interrupted.{C.RST}")
-        except Exception as e:
-            err(str(e))
-            sys.exit(1)
-    else:
-        show_general_help()
+        try: args.func(args)
+        except KeyboardInterrupt: print(f"\n  {C.DIM}Interrupted.{C.RST}")
+        except Exception as e: err(str(e)); sys.exit(1)
+    else: show_general_help()
 
 
 if __name__ == '__main__':
